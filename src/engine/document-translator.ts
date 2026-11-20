@@ -1,7 +1,124 @@
 import { isTranslatableField, shouldSkipValue } from './filter'
 import { isLexicalNode, extractLexicalTextNodes } from './lexical-compressor'
-import { translateBatchViaLibre } from './libretranslate'
+import { translateBatchViaLibreDetailed, looksUntranslated } from './libretranslate'
 import type { FallbackRetryOptions } from '../types'
+
+/**
+ * Fork 1.4.0 (§3) — schema-aware extraction options.
+ * When `allowlist` is set, only fields whose dotted path is in the allowlist
+ * (or, for containers, in `allowlistPrefixes`) are collected/translated.
+ * The allowlist is built from the Payload collection/global schema by
+ * buildLocalizedTextFieldPaths: only `localized: true` fields of text-like
+ * types (text, textarea, richText, code). This automatically skips select /
+ * radio fields and every non-localized field — the durable fix for the enum
+ * bug (translated select values failing save-back validation) and for shared
+ * -column pollution (translated seo.* overwriting the shared value).
+ * When no allowlist is passed, extraction falls back to the v1.3.3 name-based
+ * rules only (schemaAwareFiltering: false).
+ */
+export interface TranslationExtractionOptions {
+  allowlist?: Set<string>
+  allowlistPrefixes?: Set<string>
+  /** §4 — translate `layout` blocks fields. Default true. */
+  translateLayoutBlocks?: boolean
+}
+
+const TEXT_LIKE_FIELD_TYPES = new Set(['text', 'textarea', 'richText', 'code'])
+
+/**
+ * Walks a Payload fields array and returns the dotted paths of every
+ * localized text-like field, plus every ancestor prefix of those paths
+ * (so containers can be entered during extraction).
+ *
+ * Localization is inherited: a field counts when it has `localized: true`
+ * itself OR any ancestor container (group / tab / array / blocks field) is
+ * localized. `slug` is never included (slug translation is opt-in via
+ * allowSlug + the slug options).
+ *
+ * Block items are addressed as `<blocksField>.<blockSlug>.<field>` — e.g.
+ * `layout.hero.heading` — matching the path tracking in
+ * extractTranslatableStrings / applyTranslationsToDocument.
+ */
+export function buildLocalizedTextFieldPaths(fields: any[] = []): {
+  allowlist: Set<string>
+  prefixes: Set<string>
+} {
+  const allowlist = new Set<string>()
+
+  const join = (base: string, part: string) => (base ? `${base}.${part}` : part)
+
+  const walk = (fieldList: any[], basePath: string, inheritedLocalized: boolean) => {
+    if (!Array.isArray(fieldList)) return
+    for (const f of fieldList) {
+      if (!f || typeof f !== 'object') continue
+
+      if (f.type === 'tabs' && Array.isArray(f.tabs)) {
+        for (const tab of f.tabs) {
+          const tabLocalized = inheritedLocalized || tab?.localized === true
+          if (tab?.name) {
+            walk(tab.fields, join(basePath, tab.name), tabLocalized)
+          } else {
+            walk(tab.fields, basePath, tabLocalized)
+          }
+        }
+        continue
+      }
+
+      if ((f.type === 'row' || f.type === 'collapsible') && Array.isArray(f.fields)) {
+        walk(f.fields, basePath, inheritedLocalized)
+        continue
+      }
+
+      if (f.type === 'group' && f.name) {
+        walk(f.fields, join(basePath, f.name), inheritedLocalized || f.localized === true)
+        continue
+      }
+
+      if (f.type === 'blocks' && f.name && Array.isArray(f.blocks)) {
+        const localized = inheritedLocalized || f.localized === true
+        for (const block of f.blocks) {
+          if (!block?.slug) continue
+          walk(block.fields, join(join(basePath, f.name), block.slug), localized)
+        }
+        continue
+      }
+
+      if (f.type === 'array' && f.name) {
+        walk(f.fields, join(basePath, f.name), inheritedLocalized || f.localized === true)
+        continue
+      }
+
+      if (f.name && f.name !== 'slug') {
+        const localized = inheritedLocalized || f.localized === true
+        if (localized && TEXT_LIKE_FIELD_TYPES.has(f.type)) {
+          allowlist.add(join(basePath, f.name))
+        }
+      }
+    }
+  }
+
+  walk(fields, '', false)
+
+  const prefixes = new Set<string>()
+  for (const p of allowlist) {
+    const parts = p.split('.')
+    for (let i = 1; i <= parts.length; i++) {
+      prefixes.add(parts.slice(0, i).join('.'))
+    }
+  }
+
+  return { allowlist, prefixes }
+}
+
+function fieldAllowedForExtraction(
+  fieldPath: string,
+  isLeaf: boolean,
+  opts?: TranslationExtractionOptions,
+): boolean {
+  if (!opts?.allowlist) return true
+  if (isLeaf) return opts.allowlist.has(fieldPath)
+  return opts.allowlistPrefixes?.has(fieldPath) ?? false
+}
 
 /**
  * Extracts all distinct translatable strings from an arbitrary document object
@@ -14,11 +131,19 @@ export function extractTranslatableStrings(
   allowSlug = false,
   customValueExclusions?: Set<string>,
   customValuePatterns?: (string | RegExp)[],
+  opts?: TranslationExtractionOptions,
+  path = '',
 ): Set<string> {
   if (!obj || typeof obj !== 'object') return strings
 
   if (Array.isArray(obj)) {
     for (const item of obj) {
+      const itemPath =
+        item && typeof item === 'object' && typeof (item as any).blockType === 'string'
+          ? path
+            ? `${path}.${(item as any).blockType}`
+            : (item as any).blockType
+          : path
       extractTranslatableStrings(
         item,
         excludedFields,
@@ -26,6 +151,8 @@ export function extractTranslatableStrings(
         allowSlug,
         customValueExclusions,
         customValuePatterns,
+        opts,
+        itemPath,
       )
     }
     return strings
@@ -42,15 +169,21 @@ export function extractTranslatableStrings(
     return strings
   }
 
+  const translateLayoutBlocks = opts?.translateLayoutBlocks ?? true
+
   // Iterate object fields
   for (const [key, value] of Object.entries(obj)) {
-    if (!isTranslatableField(key, excludedFields, allowSlug)) continue
+    if (!isTranslatableField(key, excludedFields, allowSlug, translateLayoutBlocks)) continue
+
+    const fieldPath = path ? `${path}.${key}` : key
 
     if (typeof value === 'string') {
+      if (!fieldAllowedForExtraction(fieldPath, true, opts)) continue
       if (!shouldSkipValue(value, customValueExclusions, customValuePatterns)) {
         strings.add(value)
       }
     } else if (typeof value === 'object' && value !== null) {
+      if (!fieldAllowedForExtraction(fieldPath, false, opts)) continue
       extractTranslatableStrings(
         value,
         excludedFields,
@@ -58,6 +191,8 @@ export function extractTranslatableStrings(
         allowSlug,
         customValueExclusions,
         customValuePatterns,
+        opts,
+        fieldPath,
       )
     }
   }
@@ -75,6 +210,8 @@ export function applyTranslationsToDocument(
   allowSlug = false,
   customValueExclusions?: Set<string>,
   customValuePatterns?: (string | RegExp)[],
+  opts?: TranslationExtractionOptions,
+  path = '',
 ): any {
   if (obj === null || obj === undefined) return obj
 
@@ -86,16 +223,24 @@ export function applyTranslationsToDocument(
   }
 
   if (Array.isArray(obj)) {
-    return obj.map((item) =>
-      applyTranslationsToDocument(
+    return obj.map((item) => {
+      const itemPath =
+        item && typeof item === 'object' && typeof (item as any).blockType === 'string'
+          ? path
+            ? `${path}.${(item as any).blockType}`
+            : (item as any).blockType
+          : path
+      return applyTranslationsToDocument(
         item,
         translationMap,
         excludedFields,
         allowSlug,
         customValueExclusions,
         customValuePatterns,
-      ),
-    )
+        opts,
+        itemPath,
+      )
+    })
   }
 
   // Handle Lexical rich text AST
@@ -103,10 +248,18 @@ export function applyTranslationsToDocument(
     return applyLexicalASTWithMap(obj, translationMap, customValueExclusions, customValuePatterns)
   }
 
+  const translateLayoutBlocks = opts?.translateLayoutBlocks ?? true
+
   // Handle plain objects, blocks, groups
   const result: Record<string, any> = {}
   for (const [key, value] of Object.entries(obj)) {
-    if (!isTranslatableField(key, excludedFields, allowSlug)) {
+    if (!isTranslatableField(key, excludedFields, allowSlug, translateLayoutBlocks)) {
+      result[key] = value
+      continue
+    }
+
+    const fieldPath = path ? `${path}.${key}` : key
+    if (!fieldAllowedForExtraction(fieldPath, typeof value !== 'object' || value === null, opts)) {
       result[key] = value
       continue
     }
@@ -125,6 +278,8 @@ export function applyTranslationsToDocument(
         allowSlug,
         customValueExclusions,
         customValuePatterns,
+        opts,
+        fieldPath,
       )
     } else {
       result[key] = value
@@ -182,6 +337,27 @@ function isValueEmpty(val: any): boolean {
 }
 
 /**
+ * Fork 1.4.0: an existing value is an "echo" of the source when it is equal
+ * to the source (case- / punctuation-insensitively) or, for ar/ru/ja, carries
+ * no target-script characters. v1.3.3 only re-translated values that were
+ * empty or byte-identical to the source, so echoes that went through the old
+ * naive sentence-case fallback ("What is a handheld terminal?" from
+ * "What Is a Handheld Terminal?") froze in the target locale forever — the
+ * v1.1.0 sub-sites froze ALL echoes this way. A value that is echo-like is
+ * treated as untranslated and replaced by the fresh translation.
+ */
+function isEchoLikeValue(existing: any, source: any, targetLocale?: string): boolean {
+  if (typeof existing !== 'string' || typeof source !== 'string') return false
+  return looksUntranslated(existing, source, targetLocale || 'en')
+}
+
+function isEchoLikeArray(existing: any[], source: any[], targetLocale?: string): boolean {
+  if (!Array.isArray(existing) || !Array.isArray(source)) return false
+  if (existing.length !== source.length) return false
+  return existing.every((v, i) => v === source[i] || isEchoLikeValue(v, source[i], targetLocale))
+}
+
+/**
  * Recursively merges translated values into existingDoc,
  * but ONLY where existingDoc has empty/null/undefined values.
  * Preserves existing human translations, arrays, and blocks.
@@ -196,6 +372,7 @@ function mergeArraysPreservingExisting(
   existing: any[],
   source?: any[],
   treatSourceMatchAsFallback = true,
+  opts?: { translateLayoutBlocks?: boolean; targetLocale?: string },
 ): any[] {
   if (!Array.isArray(existing) || existing.length === 0) return translated
   if (!Array.isArray(translated) || translated.length === 0) return existing
@@ -206,7 +383,8 @@ function mergeArraysPreservingExisting(
       treatSourceMatchAsFallback &&
       Array.isArray(source) &&
       source.length > 0 &&
-      JSON.stringify(existing) === JSON.stringify(source) &&
+      (JSON.stringify(existing) === JSON.stringify(source) ||
+        isEchoLikeArray(existing, source, opts?.targetLocale)) &&
       !isValueEmpty(translated)
     ) {
       return translated
@@ -278,6 +456,7 @@ function mergeArraysPreservingExisting(
           availableExisting[matchIdx],
           sItem,
           treatSourceMatchAsFallback,
+          opts,
         ),
       )
     } else {
@@ -293,12 +472,22 @@ function mergeArraysPreservingExisting(
  * Recursively merges translated values into existingDoc,
  * but ONLY where existingDoc has empty/null/undefined values or equals the source doc fallback.
  * Preserves existing human translations, while updating blocks and untranslated fallbacks intelligently.
+ *
+ * Fork 1.4.0: values that are echo-like relative to the source (see
+ * isEchoLikeValue) are treated as untranslated fallbacks and replaced by the
+ * fresh translation — previously only byte-identical values were replaced,
+ * freezing sentence-cased echoes forever. `layout` blocks are merged
+ * field-by-field (not taken wholesale from the translated doc) when
+ * translateLayoutBlocks is on, so human edits inside target-locale layout
+ * blocks survive a re-translation; with it off, the v1.3.3 wholesale
+ * behaviour is kept.
  */
 export function mergePreservingExisting(
   translated: any,
   existing: any,
   source?: any,
   treatSourceMatchAsFallback = true,
+  opts?: { translateLayoutBlocks?: boolean; targetLocale?: string },
 ): any {
   if (translated === null || translated === undefined) return translated
   if (existing === null || existing === undefined) return translated
@@ -308,7 +497,7 @@ export function mergePreservingExisting(
     if (
       treatSourceMatchAsFallback &&
       source !== undefined &&
-      existing === source &&
+      (existing === source || isEchoLikeValue(existing, source, opts?.targetLocale)) &&
       !isValueEmpty(translated)
     ) {
       return translated
@@ -337,6 +526,7 @@ export function mergePreservingExisting(
         existing,
         Array.isArray(source) ? source : undefined,
         treatSourceMatchAsFallback,
+        opts,
       )
     }
     return translated
@@ -348,6 +538,7 @@ export function mergePreservingExisting(
     return translated
   }
 
+  const translateLayoutBlocks = opts?.translateLayoutBlocks ?? true
   const result: Record<string, any> = {}
   const allKeys = new Set([...Object.keys(translated), ...Object.keys(existing)])
 
@@ -357,7 +548,7 @@ export function mergePreservingExisting(
     const sVal = source && typeof source === 'object' ? source[key] : undefined
 
     // Non-translatable keys (blockType, id, etc.) — always take from translated
-    if (!isTranslatableField(key)) {
+    if (!isTranslatableField(key, undefined, false, translateLayoutBlocks)) {
       result[key] = tVal !== undefined ? tVal : eVal
       continue
     }
@@ -372,11 +563,11 @@ export function mergePreservingExisting(
       eVal !== null
     ) {
       // Both are objects — recurse
-      result[key] = mergePreservingExisting(tVal, eVal, sVal, treatSourceMatchAsFallback)
+      result[key] = mergePreservingExisting(tVal, eVal, sVal, treatSourceMatchAsFallback, opts)
     } else if (
       treatSourceMatchAsFallback &&
       sVal !== undefined &&
-      eVal === sVal &&
+      (eVal === sVal || isEchoLikeValue(eVal, sVal, opts?.targetLocale)) &&
       !isValueEmpty(tVal)
     ) {
       // Untranslated fallback detected! Replace with translated value
@@ -390,8 +581,20 @@ export function mergePreservingExisting(
   return result
 }
 
+export interface DocumentTranslationResult {
+  doc: Record<string, any>
+  /** Strings the document needed that did not translate (echo / engine failure). Empty on full success. */
+  failed: Set<string>
+}
+
 /**
  * Translates a complete document into a target locale in a single high-speed batch operation.
+ *
+ * Fork 1.4.0: use translateDocumentDetailed to learn which strings failed —
+ * translateDocument keeps the v1.3.3 return shape (failed strings stay as
+ * source text in the returned doc) for compatibility; the queue uses the
+ * Detailed variant and throws instead of saving when anything failed
+ * (failLoudly, §2).
  */
 export async function translateDocument(
   doc: Record<string, any>,
@@ -404,7 +607,37 @@ export async function translateDocument(
   customValueExclusions?: string[],
   customValuePatterns?: (string | RegExp)[],
   fallbackRetry?: FallbackRetryOptions,
+  options?: TranslationExtractionOptions,
 ): Promise<Record<string, any>> {
+  const { doc: translated } = await translateDocumentDetailed(
+    doc,
+    targetLocale,
+    sourceLocale,
+    engineUrl,
+    apiKey,
+    excludedFields,
+    allowSlug,
+    customValueExclusions,
+    customValuePatterns,
+    fallbackRetry,
+    options,
+  )
+  return translated
+}
+
+export async function translateDocumentDetailed(
+  doc: Record<string, any>,
+  targetLocale: string,
+  sourceLocale = 'en',
+  engineUrl = 'http://127.0.0.1:5000',
+  apiKey?: string,
+  excludedFields: string[] = [],
+  allowSlug = false,
+  customValueExclusions?: string[],
+  customValuePatterns?: (string | RegExp)[],
+  fallbackRetry?: FallbackRetryOptions,
+  options?: TranslationExtractionOptions,
+): Promise<DocumentTranslationResult> {
   const excludedSet = new Set(excludedFields)
   const valExclusionsSet = customValueExclusions ? new Set(customValueExclusions) : undefined
 
@@ -416,15 +649,17 @@ export async function translateDocument(
     allowSlug,
     valExclusionsSet,
     customValuePatterns,
+    options,
   )
   const distinctStrings = Array.from(stringSet)
 
   if (distinctStrings.length === 0) {
-    return doc
+    return { doc, failed: new Set() }
   }
 
-  // 2. Batch translate all distinct strings in one go
-  const translationMap = await translateBatchViaLibre(
+  // 2. Batch translate all distinct strings in one go (fail-explicit: the
+  // returned map holds successes only; failures are in `failed`).
+  const { map: translationMap, failed } = await translateBatchViaLibreDetailed(
     distinctStrings,
     targetLocale,
     sourceLocale,
@@ -436,13 +671,17 @@ export async function translateDocument(
     fallbackRetry,
   )
 
-  // 3. Re-inject translated values into document clone
-  return applyTranslationsToDocument(
+  // 3. Re-inject translated values into document clone (untranslated strings
+  // stay as source text here — the caller decides whether that is an error).
+  const translatedDoc = applyTranslationsToDocument(
     doc,
     translationMap,
     excludedSet,
     allowSlug,
     valExclusionsSet,
     customValuePatterns,
+    options,
   )
+
+  return { doc: translatedDoc, failed }
 }

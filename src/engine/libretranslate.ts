@@ -7,8 +7,54 @@ const SCRIPT_PATTERNS: Record<string, RegExp> = {
   ja: /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF]/,
 }
 
-// In-memory string translation cache: sourceLocale:targetLocale:text -> translatedText
-const translationCache = new Map<string, string>()
+/**
+ * Fork 1.4.0: the module-level translation cache is GONE (v1.3.3 Bug 1).
+ * The cache permanently stored source echoes as "translations" (no TTL, no
+ * eviction), so one dead-engine window poisoned (string, locale) pairs until
+ * the CMS container restarted. Re-translating a repeated string costs one
+ * engine call; saving an echo as a translation corrupts data. The persistent
+ * DB queue already re-runs jobs — no in-process cache is needed.
+ */
+
+/**
+ * Words that must never be lowercased by the smart sentence-case normalizer.
+ * Matched as substrings (case-insensitive) so "GODEN-3000", "EASCO's" or
+ * "TCP/IP-based" are protected too — a bare whole-word match let the engine
+ * translate "GODEN" as "oh my god" inside headings (Morthink).
+ * Extendable per site via FallbackRetryOptions.preserveWords.
+ */
+export const DEFAULT_PRESERVE_WORDS: string[] = [
+  'EASCO',
+  'WhatsApp',
+  'Wiegand',
+  'SUS304',
+  'SUS316',
+  'Qualcomm',
+  'Android',
+  'NFC',
+  'PSAM',
+  'RFID',
+  'UHF',
+  'LED',
+  'QR',
+  'USB',
+  'TCP/IP',
+  'RS485',
+  'RS232',
+  'IP65',
+  'PoE',
+  'WiFi',
+  'RJ45',
+  'SDK',
+  'API',
+  'DC',
+  'AC',
+  'ARM',
+  'CE',
+  'FCC',
+  'ISO',
+  'GODEN',
+]
 
 function isTitleCaseHeadline(text: string): boolean {
   if (!text || text.length < 8 || !text.includes(' ')) return false
@@ -18,10 +64,45 @@ function isTitleCaseHeadline(text: string): boolean {
   return capitalized.length / words.length >= 0.6
 }
 
-function toSentenceCase(text: string): string {
+/**
+ * Smart sentence-case normalizer (fork 1.4.0 — replaces the naive
+ * toSentenceCase, which lowercased everything after the first character and
+ * destroyed acronyms/brand names like EASCO, LED, TCP/IP).
+ * Lowercases only the first letter of each word EXCEPT:
+ * - words on the KEEP list (substring match, case-insensitive),
+ * - words containing digits (e.g. SUS304, 4G, BQ-D),
+ * - camelCase words (e.g. WhatsApp, iPhone),
+ * - the single word "I".
+ * Words are split on spaces; leading/trailing punctuation on a word is
+ * preserved while its first letter is cased.
+ */
+export function smartSentenceCase(text: string, preserveWords: string[] = DEFAULT_PRESERVE_WORDS): string {
   if (!text) return ''
-  const trimmed = text.trim()
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase()
+  const keep = preserveWords.map((w) => w.toLowerCase())
+  const isKept = (word: string): boolean => {
+    const lower = word.toLowerCase()
+    return keep.some((k) => lower.includes(k))
+  }
+  return text
+    .split(/(\s+)/)
+    .map((token) => {
+      if (!token || /^\s+$/.test(token)) return token
+      // Split leading/trailing punctuation from the word core
+      const m = token.match(/^([^A-Za-z0-9]*)([A-Za-z0-9][A-Za-z0-9'/-]*)([^A-Za-z0-9]*)$/)
+      if (!m) return token
+      const [, lead, core, trail] = m
+      if (core === 'I') return token
+      if (isKept(core)) return token
+      if (/\d/.test(core)) return token
+      // camelCase: an uppercase letter after the first character
+      if (/[a-z][A-Z]/.test(core)) return token
+      return lead + core.charAt(0).toLowerCase() + core.slice(1) + trail
+    })
+    .join('')
+}
+
+function hasTerminalPunctuation(text: string): boolean {
+  return /[.?!…]$/.test(text.trim())
 }
 
 /**
@@ -29,11 +110,17 @@ function toSentenceCase(text: string): string {
  * LibreTranslate occasionally echoes English — sometimes with a case change — for
  * certain short/technical strings. Writing those as "translations" silently poisons
  * localized rows, so they are treated as failures and the original is preserved
- * (the crawler re-detects and retries them on the next run).
+ * (the caller re-detects and retries them on the next run).
+ *
+ * Fork 1.4.0: strengthened with case-insensitive and punctuation-insensitive
+ * equality — case-only-changed echoes slipped through for Latin locales.
  */
-function looksUntranslated(val: unknown, orig: string, targetLocale: string): boolean {
+export function looksUntranslated(val: unknown, orig: string, targetLocale: string): boolean {
   if (typeof val !== 'string' || !val.trim()) return true
   if (val === orig) return true
+  const stripTerminalPunct = (s: string) => s.trim().replace(/[.?!…]+$/, '')
+  if (val.toLowerCase() === orig.toLowerCase()) return true
+  if (stripTerminalPunct(val).toLowerCase() === stripTerminalPunct(orig).toLowerCase()) return true
   const script = SCRIPT_PATTERNS[targetLocale]
   if (script && !script.test(val) && /[A-Za-z]{3,}/.test(val)) return true
   return false
@@ -67,7 +154,12 @@ export async function checkLibreTranslateHealth(
 }
 
 /**
- * Translates a single text string using LibreTranslate with retry logic
+ * Translates a single text string using LibreTranslate with retry logic.
+ *
+ * Fork 1.4.0: on final failure this THROWS instead of silently returning the
+ * source text. No in-repo caller relied on the silent return (it is not
+ * exported from the package index); callers that need a fallback must catch
+ * explicitly. Silent source returns are how echoes got saved as translations.
  */
 export async function translateSingleText(
   text: string,
@@ -87,6 +179,7 @@ export async function translateSingleText(
     headers['Authorization'] = `Bearer ${apiKey}`
   }
 
+  let lastError: Error | null = null
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const res = await fetch(`${baseUrl}/translate`, {
@@ -117,15 +210,16 @@ export async function translateSingleText(
 
       return decodeHtmlEntities(translated || text)
     } catch (err: any) {
+      lastError = err
       if (attempt === maxRetries) {
         console.warn(`[auto-translate] Failed translating string after ${maxRetries} attempts: ${err.message}`)
-        return text
+        throw new Error(`Failed translating string after ${maxRetries} attempts: ${err.message}`)
       }
       await new Promise((r) => setTimeout(r, attempt * 1000))
     }
   }
 
-  return text
+  throw lastError || new Error('Failed translating string')
 }
 
 export function splitLargeString(text: string, maxLen = 4000): string[] {
@@ -162,12 +256,100 @@ export function splitLargeString(text: string, maxLen = 4000): string[] {
   return parts.length > 0 ? parts : [text]
 }
 
+export interface BatchTranslationResult {
+  /** Only strings that translated successfully. Echoes and failures are ABSENT — never source text. */
+  map: Map<string, string>
+  /** Every input string that did not translate (echo, HTTP error, timeout, length mismatch). */
+  failed: Set<string>
+}
+
+interface RetryVariant {
+  /** The exact string sent to the engine for this variant. */
+  input: string
+  /** True when this variant's terminal "." was added by us (strip it from the result). */
+  addedPeriod: boolean
+  /** True when the original ended with "→" (re-append it after translating). */
+  hadArrow: boolean
+  /** True when the original string had no terminal punctuation (strip any "." the engine added). */
+  stripAddedPeriod: boolean
+}
+
+/**
+ * Builds the normalized retry variants for one echoed string.
+ * Variant 1 = smart sentence-case (only for Title-Case headlines, or when it
+ * differs from the original). Variant 2 = normalized + "." when the string has
+ * no terminal punctuation. A trailing "→" is stripped before translating and
+ * re-appended afterwards.
+ */
+function buildRetryVariants(
+  orig: string,
+  fallbackRetry: FallbackRetryOptions | undefined,
+): RetryVariant[] {
+  const preserveWords = fallbackRetry?.preserveWords?.length
+    ? [...DEFAULT_PRESERVE_WORDS, ...fallbackRetry.preserveWords]
+    : DEFAULT_PRESERVE_WORDS
+  const retryAll = fallbackRetry?.retryAllEchoes ?? true
+  const headline = isTitleCaseHeadline(orig)
+
+  if (!headline && !retryAll) return []
+
+  let base = orig.trim()
+  let hadArrow = false
+  if (base.endsWith('→')) {
+    hadArrow = true
+    base = base.slice(0, -1).trim()
+  }
+  if (!base) return []
+
+  const stripAddedPeriod = !hasTerminalPunctuation(base)
+  const normalized = smartSentenceCase(base, preserveWords)
+  const variants: RetryVariant[] = []
+  const seen = new Set<string>()
+
+  const push = (input: string, addedPeriod: boolean) => {
+    if (!input || seen.has(input)) return
+    seen.add(input)
+    variants.push({ input, addedPeriod, hadArrow, stripAddedPeriod })
+  }
+
+  // Variant 1: smart sentence-case. Worth trying for headlines, or whenever it
+  // actually changes the input (e.g. "Call us on WhatsApp" -> "call us on WhatsApp").
+  if (headline || normalized !== base) {
+    push(normalized, false)
+  }
+  // Variant 2: normalized + "." — the engine translates punctuated sentences
+  // reliably where it echoes bare phrases.
+  if (!hasTerminalPunctuation(normalized)) {
+    push(`${normalized}.`, true)
+  }
+
+  return variants
+}
+
+function restoreRetryResult(res: string, variant: RetryVariant): string {
+  let out = res.trim()
+  if (variant.stripAddedPeriod) {
+    out = out.replace(/[.]+$/, '')
+  }
+  if (variant.hadArrow) {
+    out = `${out} →`
+  }
+  return out
+}
+
 /**
  * Translates an array of distinct strings in chunks with persistent keep-alive and retry.
  * Chunks are bounded by both string count and total characters, and a failed chunk
  * falls back to per-string requests so one oversized string cannot sink the whole chunk.
+ *
+ * Fork 1.4.0 — FAIL-EXPLICIT contract (Bug 1 fix):
+ * Only strings that pass `looksUntranslated` enter the returned map. Echoes,
+ * engine HTTP errors, timeouts, and chunk-length mismatches after all retries
+ * are ABSENT from the map and listed in `failed` — the old code wrote the
+ * source text into the map (and the permanent in-process cache) for all of
+ * those cases, which is how echoes got saved as translations.
  */
-export async function translateBatchViaLibre(
+export async function translateBatchViaLibreDetailed(
   strings: string[],
   targetLocale: string,
   sourceLocale = 'en',
@@ -177,28 +359,23 @@ export async function translateBatchViaLibre(
   maxRetries = 3,
   onChunk?: (succeededCount: number, failedCount: number) => void,
   fallbackRetry?: FallbackRetryOptions,
-): Promise<Map<string, string>> {
+): Promise<BatchTranslationResult> {
   const translationMap = new Map<string, string>()
-  if (strings.length === 0) return translationMap
+  const failed = new Set<string>()
+  if (strings.length === 0) return { map: translationMap, failed }
 
-  // 1. Resolve any previously cached translations first
-  const uncachedStrings: string[] = []
+  // Empty strings map to themselves (no translation needed, not a failure).
+  const workStrings: string[] = []
   for (const s of strings) {
     if (!s || !s.trim()) {
       translationMap.set(s, s)
-      continue
-    }
-    const cacheKey = `${sourceLocale}:${targetLocale}:${s}`
-    const cached = translationCache.get(cacheKey)
-    if (cached !== undefined) {
-      translationMap.set(s, cached)
     } else {
-      uncachedStrings.push(s)
+      workStrings.push(s)
     }
   }
 
-  if (uncachedStrings.length === 0) {
-    return translationMap
+  if (workStrings.length === 0) {
+    return { map: translationMap, failed }
   }
 
   const headers: Record<string, string> = {
@@ -254,22 +431,94 @@ export async function translateBatchViaLibre(
     return null
   }
 
-  const saveToMapAndCache = (orig: string, trans: string) => {
-    translationMap.set(orig, trans)
-    translationCache.set(`${sourceLocale}:${targetLocale}:${orig}`, trans)
+  /**
+   * Retries a list of echoed strings with normalized variants.
+   * Returns a map of original -> translated string for the echoes that a
+   * variant rescued. Echoes no variant rescues are left out (caller marks
+   * them failed).
+   */
+  const retryEchoVariants = async (echoes: string[]): Promise<Map<string, string>> => {
+    const rescued = new Map<string, string>()
+    // Fork 1.4.0: the retry is ON by default (only `enabled: false` disables
+    // it). In v1.3.3 the retry was opt-in, but in the fork echoes are never
+    // returned as translations, so the retry is the only way an echoed string
+    // ever gets translated — leaving it off by default would fail every job
+    // containing a deterministically-echoed Title-Case string. Spec §8(e)
+    // requires the rescue to work with default options.
+    if (fallbackRetry?.enabled === false || echoes.length === 0) return rescued
+
+    // Build variant jobs, deduping identical variant inputs across echoes.
+    const jobs: { orig: string; variants: RetryVariant[] }[] = []
+    const variantInputs: string[] = []
+    const variantInputIndex = new Map<string, number>()
+    for (const orig of echoes) {
+      const variants = buildRetryVariants(orig, fallbackRetry)
+      if (variants.length === 0) continue
+      jobs.push({ orig, variants })
+      for (const v of variants) {
+        if (!variantInputIndex.has(v.input)) {
+          variantInputIndex.set(v.input, variantInputs.length)
+          variantInputs.push(v.input)
+        }
+      }
+    }
+    if (jobs.length === 0 || variantInputs.length === 0) return rescued
+
+    // Translate all variant inputs in one batch; fall back to per-input calls.
+    const variantResults = new Map<string, string>()
+    const batch = await attemptChunk(variantInputs, 40000, 2)
+    if (batch && batch.length === variantInputs.length) {
+      variantInputs.forEach((input, i) => {
+        if (batch[i] !== undefined) variantResults.set(input, batch[i])
+      })
+    } else {
+      for (const input of variantInputs) {
+        const one = await attemptChunk([input], 15000, 1)
+        if (one && one[0] !== undefined) variantResults.set(input, one[0])
+      }
+    }
+
+    for (const { orig, variants } of jobs) {
+      for (const variant of variants) {
+        const res = variantResults.get(variant.input)
+        if (res !== undefined && !looksUntranslated(res, variant.input, targetLocale)) {
+          rescued.set(orig, restoreRetryResult(res, variant))
+          break
+        }
+      }
+    }
+    return rescued
   }
 
-  // Handle any exceptionally large strings (> MAX_CHUNK_CHARS) individually by splitting
+  // Handle any exceptionally large strings (> MAX_CHUNK_CHARS) individually by splitting.
+  // If any part fails, the whole string is failed — never join source text back in.
   const normalStrings: string[] = []
-  for (const s of uncachedStrings) {
+  for (const s of workStrings) {
     if (s.length > MAX_CHUNK_CHARS) {
       const parts = splitLargeString(s, MAX_CHUNK_CHARS)
       const translatedParts: string[] = []
+      let partFailed = false
       for (const part of parts) {
         const trans = await attemptChunk([part])
-        translatedParts.push(trans ? trans[0] : part)
+        if (trans && !looksUntranslated(trans[0], part, targetLocale)) {
+          translatedParts.push(trans[0])
+        } else {
+          // One echo attempt on the part before giving up on the whole string.
+          const rescued = await retryEchoVariants([part])
+          const r = rescued.get(part)
+          if (r !== undefined) {
+            translatedParts.push(r)
+          } else {
+            partFailed = true
+            break
+          }
+        }
       }
-      saveToMapAndCache(s, translatedParts.join('\n\n'))
+      if (!partFailed) {
+        translationMap.set(s, translatedParts.join('\n\n'))
+      } else {
+        failed.add(s)
+      }
     } else {
       normalStrings.push(s)
     }
@@ -295,54 +544,32 @@ export async function translateBatchViaLibre(
     const translated = await attemptChunk(chunk)
 
     if (translated) {
-      let flagged = 0
-      const retryCandidates: { orig: string; transformed: string }[] = []
-
+      const echoes: string[] = []
       chunk.forEach((orig, idx) => {
         if (looksUntranslated(translated[idx], orig, targetLocale)) {
-          if (fallbackRetry?.enabled && isTitleCaseHeadline(orig)) {
-            const transformed =
-              fallbackRetry.strategy === 'lower-case' ? orig.toLowerCase() : toSentenceCase(orig)
-            retryCandidates.push({ orig, transformed })
-          } else {
-            saveToMapAndCache(orig, orig)
-            flagged++
-          }
+          echoes.push(orig)
         } else {
-          saveToMapAndCache(orig, translated[idx])
+          translationMap.set(orig, translated[idx])
         }
       })
 
-      // Attempt fallback retry on Title Case echo candidates
-      if (retryCandidates.length > 0) {
-        const transformedList = retryCandidates.map((c) => c.transformed)
-        const retryResults = await attemptChunk(transformedList, 40000, 2)
-        if (retryResults && retryResults.length === retryCandidates.length) {
-          retryCandidates.forEach((c, i) => {
-            const res = retryResults[i]
-            if (res && !looksUntranslated(res, c.transformed, targetLocale)) {
-              saveToMapAndCache(c.orig, res)
-            } else {
-              saveToMapAndCache(c.orig, c.orig)
-              flagged++
-            }
-          })
-        } else {
-          for (const c of retryCandidates) {
-            const one = await attemptChunk([c.transformed], 15000, 1)
-            if (one && !looksUntranslated(one[0], c.transformed, targetLocale)) {
-              saveToMapAndCache(c.orig, one[0])
-            } else {
-              saveToMapAndCache(c.orig, c.orig)
-              flagged++
-            }
+      let failedInChunk = 0
+      if (echoes.length > 0) {
+        const rescued = await retryEchoVariants(echoes)
+        for (const orig of echoes) {
+          const r = rescued.get(orig)
+          if (r !== undefined) {
+            translationMap.set(orig, r)
+          } else {
+            failed.add(orig)
+            failedInChunk++
           }
         }
       }
 
-      if (onChunk) onChunk(chunk.length - flagged, flagged)
-      if (flagged > 0) {
-        console.warn(`[auto-translate] ${flagged}/${chunk.length} strings came back untranslated (source echo)`)
+      if (onChunk) onChunk(chunk.length - failedInChunk, failedInChunk)
+      if (failedInChunk > 0) {
+        console.warn(`[auto-translate] ${failedInChunk}/${chunk.length} strings came back untranslated (source echo) — left untranslated, not saved as source`)
       }
       continue
     }
@@ -351,37 +578,67 @@ export async function translateBatchViaLibre(
     console.warn(
       `[auto-translate] Chunk of ${chunk.length} strings failed, falling back to per-string requests...`,
     )
-    let failed = 0
+    let failedInChunk = 0
     for (const s of chunk) {
       const one = await attemptChunk([s], 15000, 1)
       if (one && !looksUntranslated(one[0], s, targetLocale)) {
-        saveToMapAndCache(s, one[0])
-      } else if (fallbackRetry?.enabled && isTitleCaseHeadline(s)) {
-        const transformed =
-          fallbackRetry.strategy === 'lower-case' ? s.toLowerCase() : toSentenceCase(s)
-        const retryOne = await attemptChunk([transformed], 15000, 1)
-        if (retryOne && !looksUntranslated(retryOne[0], transformed, targetLocale)) {
-          saveToMapAndCache(s, retryOne[0])
-        } else {
-          saveToMapAndCache(s, s)
-          failed++
-        }
+        translationMap.set(s, one[0])
+        continue
+      }
+      const rescued = await retryEchoVariants([s])
+      const r = rescued.get(s)
+      if (r !== undefined) {
+        translationMap.set(s, r)
       } else {
-        saveToMapAndCache(s, s)
-        failed++
+        failed.add(s)
+        failedInChunk++
       }
     }
-    if (onChunk) onChunk(chunk.length - failed, failed)
-    if (failed > 0) {
-      console.error(`[auto-translate] ${failed} strings failed even after per-string fallback. Preserving originals.`)
+    if (onChunk) onChunk(chunk.length - failedInChunk, failedInChunk)
+    if (failedInChunk > 0) {
+      console.error(`[auto-translate] ${failedInChunk} strings failed even after per-string fallback. Left untranslated (not saved as source).`)
     }
   }
 
-  return translationMap
+  return { map: translationMap, failed }
 }
 
 /**
- * Translates a key-value dictionary { t_0: "Hello", t_1: "World" }
+ * Translates an array of distinct strings in chunks. Compatibility wrapper
+ * around translateBatchViaLibreDetailed — same signature and return type as
+ * v1.3.3 (a Map of successfully translated strings only). Echoes and failures
+ * are ABSENT from the map; use translateBatchViaLibreDetailed to inspect them.
+ */
+export async function translateBatchViaLibre(
+  strings: string[],
+  targetLocale: string,
+  sourceLocale = 'en',
+  baseUrl = 'http://127.0.0.1:5000',
+  apiKey?: string,
+  chunkSize = 30,
+  maxRetries = 3,
+  onChunk?: (succeededCount: number, failedCount: number) => void,
+  fallbackRetry?: FallbackRetryOptions,
+): Promise<Map<string, string>> {
+  const { map } = await translateBatchViaLibreDetailed(
+    strings,
+    targetLocale,
+    sourceLocale,
+    baseUrl,
+    apiKey,
+    chunkSize,
+    maxRetries,
+    onChunk,
+    fallbackRetry,
+  )
+  return map
+}
+
+/**
+ * Translates a key-value dictionary { t_0: "Hello", t_1: "World" }.
+ * Entries whose values did not translate keep the original (unchanged
+ * behaviour) — callers that need to detect the gap should use
+ * translateBatchViaLibreDetailed directly.
  */
 export async function translateJsonObjectViaLibre(
   obj: Record<string, string>,

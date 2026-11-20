@@ -17,12 +17,37 @@ export interface CollectionConfigOptions {
   translateSlug?: boolean
 }
 
+export interface SlugChangeInfo {
+  collection: string
+  docId: string | number
+  locale: string
+  /** Previously stored slug ('' when the plugin generates one for the first time). */
+  oldSlug: string
+  newSlug: string
+}
+
 export interface SlugTranslationOptions {
   /**
    * Whether to automatically generate translated slugs.
    * Default: false (preserves source slug across locales).
    */
   enabled?: boolean
+
+  /**
+   * Fork 1.4.0 (§6): when true (default), an existing non-empty target slug is
+   * NEVER regenerated — not even when it equals the source slug. Only a
+   * missing/empty target slug gets generated. Set false to restore the
+   * v1.3.3 behaviour (regenerate when the target slug equals the source slug).
+   */
+  freezeExisting?: boolean
+
+  /**
+   * Fork 1.4.0 (§6): called whenever the plugin writes a slug that differs
+   * from the previously stored one (first generation counts as oldSlug '').
+   * Default: logs loudly. The later auto-redirect step consumes this hook;
+   * the fork itself does NOT create redirects.
+   */
+  onSlugChange?: (info: SlugChangeInfo) => void | Promise<void>
 
   /**
    * If true, only generate translated slugs for Latin-script locales (es, fr, de, it, pt, etc.)
@@ -138,6 +163,28 @@ export interface AutoTranslatePluginOptions {
   fallbackRetry?: FallbackRetryOptions
 
   /**
+   * Fork 1.4.0 (§4): translate `layout` blocks fields. Default true.
+   * Set false to restore the v1.3.3 behaviour (layout blocks never translated).
+   */
+  translateLayoutBlocks?: boolean
+
+  /**
+   * Fork 1.4.0 (§2): when true (default), a translation job whose strings
+   * failed to translate THROWS instead of saving the source text as the
+   * translation — the persistent queue then retries it with backoff. Set
+   * false to restore the v1.3.3 save-source behaviour during migration.
+   */
+  failLoudly?: boolean
+
+  /**
+   * Fork 1.4.0 (§3): when true (default), only localized text-like fields
+   * (text, textarea, richText, code with localized: true) are extracted for
+   * translation — select/radio and non-localized fields are never translated
+   * and never reach the update payload. Set false for name-based rules only.
+   */
+  schemaAwareFiltering?: boolean
+
+  /**
    * Collections to include or customize
    */
   collections?: Record<string, boolean | CollectionConfigOptions>
@@ -174,17 +221,44 @@ export interface AutoTranslatePluginOptions {
 export interface FallbackRetryOptions {
   /**
    * Whether to enable fallback retry when strings return untranslated (such as Title Cased headlines).
-   * Default: false (disabled).
+   *
+   * Fork 1.4.0 (§5): default TRUE (retry on unless explicitly `enabled: false`).
+   * v1.3.3 defaulted this to false, but in the fork echoes are never returned
+   * as translations, so the retry is the only way an echoed string ever gets
+   * translated — leaving it off by default would fail every job containing a
+   * deterministically-echoed Title-Case string. Spec §8(e) requires the
+   * rescue to work with default options. Set `enabled: false` to restore the
+   * v1.3.3 behaviour (no retry; echoed strings fail the job when failLoudly).
    */
   enabled?: boolean
 
   /**
    * Strategy for fallback transformation.
-   * 'sentence-case' transforms "Headline Words In Title Case" -> "Headline words in title case" before retrying.
+   * 'sentence-case' transforms "Headline Words In Title Case" -> "headline words in title case" before retrying
+   * (first letter of each word lowercased, except KEEP words — see below).
    * 'lower-case' transforms to lowercase.
    * Default: 'sentence-case'
+   *
+   * Fork 1.4.0 (§5): 'sentence-case' now means the SMART normalizer — it
+   * lowercases only the first letter of each word, preserving KEEP-list
+   * words (EASCO, LED, TCP/IP, ...), digit-containing words, camelCase words
+   * and "I". The old naive version destroyed acronyms.
    */
   strategy?: 'sentence-case' | 'lower-case'
+
+  /**
+   * Fork 1.4.0 (§5): extra words the smart normalizer must never lowercase,
+   * in addition to the built-in KEEP list. Matched as substrings
+   * (case-insensitive), so "GODEN" also protects "GODEN-3000".
+   */
+  preserveWords?: string[]
+
+  /**
+   * Fork 1.4.0 (§5): when true (default), normalized retry variants are
+   * attempted for ANY echoed/failed string, not only Title-Case headlines.
+   * Set false to restore the v1.3.3 behaviour (retry headlines only).
+   */
+  retryAllEchoes?: boolean
 }
 
 export interface TranslationJob {

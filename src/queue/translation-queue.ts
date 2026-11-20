@@ -5,12 +5,51 @@ import type {
   CollectionConfigOptions,
   FallbackRetryOptions,
   SchemaTranslationOptions,
+  SlugChangeInfo,
   SlugTranslationOptions,
   TranslationJob,
 } from '../types'
-import { translateDocument, mergePreservingExisting } from '../engine/document-translator'
+import {
+  translateDocumentDetailed,
+  mergePreservingExisting,
+  buildLocalizedTextFieldPaths,
+  type TranslationExtractionOptions,
+} from '../engine/document-translator'
 import { defaultSlugify } from '../engine/slugifier'
+import { checkLibreTranslateHealth } from '../engine/libretranslate'
 import { translateSchemaJSONLD } from '../engine/schema-translator'
+
+/**
+ * Fork 1.4.0 (§2): second loop guard for the afterChange hook.
+ * The hook relies on `req.context.isAutoTranslating`, but Local-API
+ * creates/updates with `context: { isAutoTranslating: true }` were PROVEN
+ * (2026-11-16, CMS logs) to still enqueue jobs. This module-level set holds
+ * the keys of docs currently being written by translateAndSaveSingleLocale;
+ * the hook returns early while a doc's key is present. Keys are
+ * `${entityType}:${slug}:${docId}:${targetLocale}`.
+ */
+export const inFlightTranslations = new Set<string>()
+
+export function inFlightTranslationKey(
+  entityType: 'collection' | 'global',
+  slug: string,
+  docId: string | number | undefined,
+  locale: string,
+): string {
+  return `${entityType}:${slug}:${docId ?? 'global'}:${locale}`
+}
+
+export function isDocBeingTranslated(
+  entityType: 'collection' | 'global',
+  slug: string,
+  docId?: string | number,
+): boolean {
+  const prefix = `${entityType}:${slug}:${docId ?? 'global'}:`
+  for (const key of inFlightTranslations) {
+    if (key.startsWith(prefix)) return true
+  }
+  return false
+}
 
 export interface QueueStats {
   queued: number
@@ -39,6 +78,25 @@ export interface TranslationQueueOptions {
   sourceLocale?: string
   targetLocales?: string[]
   disablePersistentQueue?: boolean
+  /**
+   * Fork 1.4.0 (§2/§7): when true (default), a job that leaves any string
+   * untranslated (engine echo / HTTP error / timeout) THROWS instead of
+   * saving the source text into the target locale. The persistent queue
+   * then retries with backoff and marks the job `failed` after maxAttempts.
+   * Set false to restore the v1.3.3 behaviour (save source text as fallback).
+   */
+  failLoudly?: boolean
+  /**
+   * Fork 1.4.0 (§3/§7): when true (default), only fields that are
+   * `localized: true` and text-like in the collection/global schema are
+   * extracted and translated. When false, only the name-based rules apply.
+   */
+  schemaAwareFiltering?: boolean
+  /**
+   * Fork 1.4.0 (§4/§7): translate `layout` block fields. Default true.
+   * When false, `layout` is excluded again (v1.3.3 behaviour).
+   */
+  translateLayoutBlocks?: boolean
 }
 
 export class TranslationQueue {
@@ -62,6 +120,15 @@ export class TranslationQueue {
   private targetLocales: string[]
   private pool: any | null = null
   private dbReady: Promise<void> | null = null
+  // Fork 1.4.0 (§2/§3/§4/§7)
+  private failLoudly: boolean
+  private schemaAwareFiltering: boolean
+  private translateLayoutBlocks: boolean
+  // Fork 1.4.0 (§2) engine health gate state: cached probe result (30s)
+  // plus a single recheck timer so jobs resume after the engine recovers.
+  private engineHealthCache: { ok: boolean; error?: string; at: number } | null = null
+  private engineDownLogged = false
+  private healthRecheckTimer: NodeJS.Timeout | null = null
 
   public stats: QueueStats = {
     queued: 0,
@@ -83,6 +150,9 @@ export class TranslationQueue {
     this.schemaOptions = options.schema
     this.collectionsConfig = options.collections
     this.treatSourceMatchAsFallback = options.treatSourceMatchAsFallback ?? true
+    this.failLoudly = options.failLoudly ?? true
+    this.schemaAwareFiltering = options.schemaAwareFiltering ?? true
+    this.translateLayoutBlocks = options.translateLayoutBlocks ?? true
     this.sourceLocale = options.sourceLocale || 'en'
     this.targetLocales = options.targetLocales || ['ru', 'uk']
 
@@ -245,9 +315,45 @@ export class TranslationQueue {
   /**
    * Worker loop for PostgreSQL persistent queue
    */
+  /**
+   * Fork 1.4.0 (§2) engine health gate: probe the engine (cached 30s) before
+   * picking up work. While it is down the job stays `pending` — its attempt
+   * is NOT consumed and no source text is saved as a "translation". A single
+   * 60s recheck timer resumes the queue once the engine recovers.
+   */
+  private async checkEngineHealthCached(): Promise<{ ok: boolean; error?: string }> {
+    const now = Date.now()
+    if (this.engineHealthCache && now - this.engineHealthCache.at < 30000) {
+      return this.engineHealthCache
+    }
+    const health = await checkLibreTranslateHealth(this.engineUrl, this.apiKey)
+    this.engineHealthCache = { ok: health.ok, error: health.error, at: now }
+    return this.engineHealthCache
+  }
+
   private async processPersistentNext(): Promise<void> {
     if (!this.pool || !this.payload) return
     if (this.activeJobs.size >= this.concurrency) return
+
+    // Fork 1.4.0 (§2): engine health gate — see checkEngineHealthCached.
+    const health = await this.checkEngineHealthCached()
+    if (!health.ok) {
+      if (!this.engineDownLogged) {
+        console.error(
+          `[auto-translate] Engine down (${health.error || 'unreachable'}) — pausing queue; jobs stay pending and will retry when the engine recovers.`,
+        )
+        this.engineDownLogged = true
+      }
+      if (!this.healthRecheckTimer) {
+        this.healthRecheckTimer = setTimeout(() => {
+          this.healthRecheckTimer = null
+          void this.processPersistentNext()
+        }, 60000)
+        this.healthRecheckTimer.unref?.()
+      }
+      return
+    }
+    this.engineDownLogged = false
 
     try {
       const res = await this.pool.query(`
@@ -414,6 +520,25 @@ export class TranslationQueue {
         ? Boolean(colOpts.translateSlug)
         : Boolean(this.slugOptions?.enabled)
 
+    // Fork 1.4.0 (§3): schema-aware allowlist — only `localized: true`
+    // text-like fields are extracted/translated. The same schema fields are
+    // reused by stripUnlocalizedFields below.
+    let schemaFields: any[] | undefined
+    if (entityType === 'collection') {
+      schemaFields = this.payload.collections[slug]?.config?.fields
+    } else {
+      const globalConfig =
+        (this.payload.globals as any)?.config?.find?.((g: any) => g.slug === slug) ||
+        (this.payload as any).config?.globals?.find?.((g: any) => g.slug === slug)
+      schemaFields = globalConfig?.fields
+    }
+    const extractionOpts: TranslationExtractionOptions = { translateLayoutBlocks: this.translateLayoutBlocks }
+    if (this.schemaAwareFiltering && schemaFields) {
+      const { allowlist, prefixes } = buildLocalizedTextFieldPaths(schemaFields)
+      extractionOpts.allowlist = allowlist
+      extractionOpts.allowlistPrefixes = prefixes
+    }
+
     console.log(
       `[auto-translate] 🚀 Translating ${entityType} '${slug}' (ID: ${docId || 'global'}) into [${targetLocale}]...`,
     )
@@ -445,8 +570,9 @@ export class TranslationQueue {
       existingDoc = {}
     }
 
-    // 2. Translate from source locale
-    const translatedData = await translateDocument(
+    // 2. Translate from source locale (fail-explicit: `failed` holds every
+    // string that echoed or errored — it is never returned as a translation).
+    const { doc: translatedData, failed: failedStrings } = await translateDocumentDetailed(
       data,
       targetLocale,
       sourceLocale,
@@ -457,7 +583,21 @@ export class TranslationQueue {
       this.customValueExclusions,
       this.customValuePatterns,
       this.fallbackRetry,
+      extractionOpts,
     )
+
+    // Fork 1.4.0 (§2): fail loudly instead of saving source text as a
+    // "translation". Throwing here lets the persistent queue retry with
+    // backoff and mark the job `failed` after maxAttempts; the in-memory
+    // path reports the failure to the caller.
+    if (this.failLoudly && failedStrings.size > 0) {
+      throw new Error(
+        `[auto-translate] ${failedStrings.size} string(s) failed to translate for ${entityType} '${slug}' (ID: ${docId || 'global'}) into [${targetLocale}] (engine echo / error). Not saving. First failures: ${Array.from(failedStrings)
+          .slice(0, 3)
+          .map((s) => JSON.stringify(s))
+          .join(', ')}`,
+      )
+    }
 
     // 3. Merge: apply translations where target locale is empty or matches source doc fallback
     const mergedData = mergePreservingExisting(
@@ -465,9 +605,23 @@ export class TranslationQueue {
       existingDoc,
       data,
       this.treatSourceMatchAsFallback,
+      { translateLayoutBlocks: this.translateLayoutBlocks, targetLocale },
     )
 
     // 4. Handle optional slug translation if enabled and field is localized
+    // Fork 1.4.0 (§6) — slug freeze: an existing non-empty target slug is
+    // NEVER regenerated (v1.3.3 regenerated it whenever it equalled the
+    // source slug). Slugs are NFC-normalized, and every slug the plugin
+    // writes that differs from the previously stored one is reported via
+    // onSlugChange (default: a loud log) so a future auto-redirect step can
+    // consume it. The fork itself creates no redirects.
+    // NOTE: the merge in step 3 takes the slug from the translated doc
+    // (source/engine slug), so the freeze MUST re-assert the stored slug
+    // here — without this the merge alone would defeat the freeze. (Proven
+    // by a direct merge test: merged.slug was the source slug even with a
+    // different stored target slug.)
+    const prevSlug = typeof existingDoc?.slug === 'string' ? existingDoc.slug : ''
+    let slugGenerated = false
     if (translateSlugConfig && entityType === 'collection') {
       const collectionConfig = this.payload.collections[slug]?.config
 
@@ -495,8 +649,13 @@ export class TranslationQueue {
       if (slugField && 'localized' in slugField && slugField.localized) {
         const sourceSlug = data?.slug
         const existingSlug = existingDoc?.slug
+        const freezeExisting = this.slugOptions?.freezeExisting ?? true
+        const sourceSlugNFC =
+          typeof sourceSlug === 'string' ? sourceSlug.normalize('NFC') : sourceSlug
+        const existingSlugNFC =
+          typeof existingSlug === 'string' ? existingSlug.normalize('NFC') : existingSlug
 
-        if (!existingSlug || existingSlug === sourceSlug) {
+        if (!existingSlug || (!freezeExisting && existingSlugNFC === sourceSlugNFC)) {
           const configuredTitleField = this.slugOptions?.sourceField
           const sourceTitle =
             (configuredTitleField && (translatedData[configuredTitleField] || data?.[configuredTitleField])) ||
@@ -516,7 +675,44 @@ export class TranslationQueue {
           }
 
           mergedData.slug = targetSlug || sourceSlug
+          slugGenerated = true
+        } else {
+          // Freeze: keep the stored target slug.
+          mergedData.slug = existingSlug
         }
+      } else if (slugField) {
+        // Slug field is NOT localized: the slug is shared across locales.
+        // Never touch it from a locale job.
+        delete mergedData.slug
+      }
+    } else if (prevSlug) {
+      // Slug translation disabled: never touch the stored target slug.
+      mergedData.slug = prevSlug
+    }
+
+    // NFC-normalize whatever slug will be written.
+    if (typeof mergedData.slug === 'string') {
+      mergedData.slug = mergedData.slug.normalize('NFC')
+    }
+
+    if (slugGenerated && typeof mergedData.slug === 'string' && mergedData.slug !== prevSlug) {
+      const info: SlugChangeInfo = {
+        collection: slug,
+        docId: docId!,
+        locale: targetLocale,
+        oldSlug: prevSlug,
+        newSlug: mergedData.slug,
+      }
+      try {
+        if (this.slugOptions?.onSlugChange) {
+          await this.slugOptions.onSlugChange(info)
+        } else {
+          console.log(
+            `[auto-translate] slug changed for ${slug} (ID: ${docId}) [${targetLocale}]: "${prevSlug}" -> "${mergedData.slug}"`,
+          )
+        }
+      } catch (err: any) {
+        console.warn('[auto-translate] onSlugChange handler failed:', err?.message || err)
       }
     }
 
@@ -590,43 +786,42 @@ export class TranslationQueue {
     delete mergedData.published_at
     delete mergedData._status
 
-    if (entityType === 'collection') {
-      const colConfig = this.payload.collections[slug]?.config
-      if (colConfig?.fields) {
-        stripUnlocalizedFields(mergedData, colConfig.fields)
-      }
-    } else {
-      const globalConfig =
-        (this.payload.globals as any)?.config?.find?.((g: any) => g.slug === slug) ||
-        (this.payload as any).config?.globals?.find?.((g: any) => g.slug === slug)
-      if (globalConfig?.fields) {
-        stripUnlocalizedFields(mergedData, globalConfig.fields)
-      }
+    if (schemaFields) {
+      stripUnlocalizedFields(mergedData, schemaFields)
     }
 
     localizeItemIds(mergedData, targetLocale)
 
-    if (entityType === 'collection') {
-      await this.payload.update({
-        collection: slug as any,
-        id: docId!,
-        locale: targetLocale as any,
-        data: mergedData,
-        draft: isDraft,
-        context: {
-          isAutoTranslating: true, // Infinite loop guard
-        },
-      })
-    } else {
-      await this.payload.updateGlobal({
-        slug: slug as any,
-        locale: targetLocale as any,
-        data: mergedData,
-        draft: isDraft,
-        context: {
-          isAutoTranslating: true, // Infinite loop guard
-        },
-      })
+    // Fork 1.4.0 (§2): mark this doc in-flight while the write happens so
+    // the afterChange hook skips it even though the `req.context`
+    // isAutoTranslating guard is unreliable on Local-API writes.
+    const inFlightKey = inFlightTranslationKey(entityType, slug, docId, targetLocale)
+    inFlightTranslations.add(inFlightKey)
+    try {
+      if (entityType === 'collection') {
+        await this.payload.update({
+          collection: slug as any,
+          id: docId!,
+          locale: targetLocale as any,
+          data: mergedData,
+          draft: isDraft,
+          context: {
+            isAutoTranslating: true, // Infinite loop guard
+          },
+        })
+      } else {
+        await this.payload.updateGlobal({
+          slug: slug as any,
+          locale: targetLocale as any,
+          data: mergedData,
+          draft: isDraft,
+          context: {
+            isAutoTranslating: true, // Infinite loop guard
+          },
+        })
+      }
+    } finally {
+      inFlightTranslations.delete(inFlightKey)
     }
 
     console.log(`  ✓ [${targetLocale.toUpperCase()}] Updated ${slug} (ID: ${docId || 'global'})`)
@@ -747,40 +942,101 @@ export function localizeItemIds(item: any, targetLocale: string): void {
   }
 }
 
+/**
+ * Fork 1.4.0 (§3): strips EVERY non-localized field from the update payload
+ * (except `id` and `slug`) so a locale job can never overwrite a shared
+ * column — select/enum values, relationship ids, numbers, dates, booleans.
+ * v1.3.3 only deleted non-localized ARRAY/BLOCKS fields and left scalars
+ * in the payload (a translated select value then failed save-back
+ * validation, and shared seo.* columns were overwritten per locale).
+ *
+ * Localization is inherited: a field counts as localized when it has
+ * `localized: true` itself OR any ancestor container (group / tab / array /
+ * blocks field) is localized. Unknown keys (not in the schema) are left
+ * alone — they are system-managed or plugin-managed, not field values.
+ * Omitting a field from a Payload update leaves the stored value untouched,
+ * so deleting non-localized fields here is safe.
+ */
 export function stripUnlocalizedFields(data: Record<string, any>, fields: any[] = []): void {
   if (!data || typeof data !== 'object') return
 
-  const processFields = (fieldList: any[], targetObj: Record<string, any>) => {
+  const processFields = (
+    fieldList: any[],
+    targetObj: Record<string, any>,
+    inheritedLocalized: boolean,
+  ) => {
     if (!Array.isArray(fieldList) || !targetObj || typeof targetObj !== 'object') return
 
     for (const f of fieldList) {
-      if (!f) continue
+      if (!f || typeof f !== 'object') continue
 
       if (f.type === 'tabs' && Array.isArray(f.tabs)) {
         for (const tab of f.tabs) {
-          if (tab.name) {
-            if (!tab.localized && targetObj[tab.name]) {
-              processFields(tab.fields, targetObj[tab.name])
-            }
+          const tabLocalized = inheritedLocalized || tab?.localized === true
+          if (tab?.name && targetObj[tab.name] && typeof targetObj[tab.name] === 'object') {
+            processFields(tab.fields, targetObj[tab.name], tabLocalized)
           } else {
-            processFields(tab.fields, targetObj)
+            processFields(tab.fields, targetObj, tabLocalized)
           }
         }
-      } else if ((f.type === 'row' || f.type === 'collapsible') && Array.isArray(f.fields)) {
-        processFields(f.fields, targetObj)
-      } else if (f.type === 'group' && f.name && targetObj[f.name]) {
-        if (!f.localized) {
-          processFields(f.fields, targetObj[f.name])
+        continue
+      }
+
+      if ((f.type === 'row' || f.type === 'collapsible') && Array.isArray(f.fields)) {
+        processFields(f.fields, targetObj, inheritedLocalized)
+        continue
+      }
+
+      if (f.type === 'group' && f.name) {
+        if (targetObj[f.name] && typeof targetObj[f.name] === 'object') {
+          processFields(f.fields, targetObj[f.name], inheritedLocalized || f.localized === true)
         }
-      } else if (f.name && f.name in targetObj) {
-        if (!f.localized) {
-          if (f.type === 'array' || f.type === 'blocks') {
-            delete targetObj[f.name]
+        continue
+      }
+
+      if (f.type === 'array' && f.name) {
+        const localized = inheritedLocalized || f.localized === true
+        if (!(f.name in targetObj)) continue
+        if (!localized) {
+          delete targetObj[f.name]
+        } else if (Array.isArray(targetObj[f.name])) {
+          for (const item of targetObj[f.name]) {
+            if (item && typeof item === 'object') {
+              processFields(f.fields, item, true)
+            }
           }
+        }
+        continue
+      }
+
+      if (f.type === 'blocks' && f.name) {
+        const localized = inheritedLocalized || f.localized === true
+        if (!(f.name in targetObj)) continue
+        if (!localized) {
+          delete targetObj[f.name]
+        } else if (Array.isArray(targetObj[f.name])) {
+          const blockDefs = new Map<string, any>()
+          for (const b of f.blocks || []) {
+            if (b?.slug) blockDefs.set(b.slug, b)
+          }
+          for (const item of targetObj[f.name]) {
+            if (item && typeof item === 'object') {
+              const def = blockDefs.get(item.blockType)
+              processFields(def?.fields || [], item, true)
+            }
+          }
+        }
+        continue
+      }
+
+      if (f.name && f.name in targetObj) {
+        const localized = inheritedLocalized || f.localized === true
+        if (!localized && f.name !== 'id' && f.name !== 'slug') {
+          delete targetObj[f.name]
         }
       }
     }
   }
 
-  processFields(fields, data)
+  processFields(fields, data, false)
 }

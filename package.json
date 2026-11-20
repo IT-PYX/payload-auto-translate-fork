@@ -1,17 +1,17 @@
 {
   "name": "@itpyx/payload-auto-translate",
-  "version": "1.3.3",
-  "description": "High-performance auto-translation plugin for Payload CMS 3.x with LibreTranslate, Lexical Rich Text AST compression, debounced background worker queue, SEO slugification, and direct PostgreSQL bulk crawler.",
+  "version": "1.4.0",
+  "description": "High-performance auto-translation plugin for Payload CMS 3.x with LibreTranslate, Lexical Rich Text AST compression, debounced background worker queue, SEO slugification, and direct PostgreSQL bulk crawler. Fork 1.4.0: fail-explicit translations (no cached echoes), schema-aware field filtering, layout-block translation, smart sentence-case retry, slug freeze.",
   "license": "MIT",
   "type": "module",
   "author": "IT-PYX",
-  "homepage": "https://github.com/IT-PYX/payload-auto-translate#readme",
+  "homepage": "https://github.com/IT-PYX/payload-auto-translate-fork#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/IT-PYX/payload-auto-translate.git"
+    "url": "git+https://github.com/IT-PYX/payload-auto-translate-fork.git"
   },
   "bugs": {
-    "url": "https://github.com/IT-PYX/payload-auto-translate/issues"
+    "url": "https://github.com/IT-PYX/payload-auto-translate-fork/issues"
   },
   "keywords": [
     "payload",
@@ -55,7 +55,7 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
-    "test": "node tests/plugin.test.mjs && node tests/schema-translator.test.mjs && node tests/persistent-queue.test.mjs",
+    "test": "node tests/plugin.test.mjs && node tests/schema-translator.test.mjs && node tests/persistent-queue.test.mjs && node tests/fork-1.4.0.test.mjs",
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run build && npm test"
   },

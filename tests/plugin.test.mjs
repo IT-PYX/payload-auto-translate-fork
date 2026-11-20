@@ -313,8 +313,12 @@ test('6. Unlocalized Field Stripping & Ghost Row Prevention (stripUnlocalizedFie
     stripUnlocalizedFields(data, schemaFields);
 
     assert.equal(data.title, '10.1-Inch Face Recognition Terminal');
-    assert.equal(data.price, 299);
-    assert.equal(data.featuredImage, 45);
+    // Fork 1.4.0 (§3): stripUnlocalizedFields now deletes EVERY non-localized
+    // field except id/slug (v1.3.3 kept non-localized scalars in the update
+    // payload). Omitting a field from a Payload update leaves the stored
+    // value untouched, so this is safe.
+    assert.equal(data.price, undefined);
+    assert.equal(data.featuredImage, undefined);
     assert.equal(data.gallery, undefined); // Stripped to prevent ghost rows
     assert.ok(Array.isArray(data.features));
     assert.equal(data.features.length, 1);

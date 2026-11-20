@@ -1,5 +1,6 @@
 import type { CollectionAfterChangeHook, GlobalAfterChangeHook, PayloadRequest } from 'payload'
 import type { TranslationQueue } from '../queue/translation-queue'
+import { isDocBeingTranslated } from '../queue/translation-queue'
 import type { AutoTranslatePluginOptions } from '../types'
 
 export interface HookContext {
@@ -22,6 +23,14 @@ export function createCollectionAfterChangeHook(
   return async ({ doc, operation, req }: { doc: any; operation: string; req: PayloadRequest }) => {
     // 1. Safety Guard: Skip if triggered by auto-translator to avoid infinite loops
     if (req?.context?.isAutoTranslating) {
+      return doc
+    }
+
+    // Fork 1.4.0 (§2): second loop guard. The `req.context` flag above is
+    // unreliable on Local-API creates/updates (proven 2026-11-16: a create
+    // with context { isAutoTranslating: true } still enqueued a job). The
+    // queue marks docs in-flight while it writes them; skip those too.
+    if (isDocBeingTranslated('collection', slug, doc?.id)) {
       return doc
     }
 
@@ -74,6 +83,11 @@ export function createGlobalAfterChangeHook(
 
     return async ({ doc, req }: { doc: any; req: PayloadRequest }) => {
     if (req?.context?.isAutoTranslating) {
+      return doc
+    }
+
+    // Fork 1.4.0 (§2): second loop guard — see the collection hook above.
+    if (isDocBeingTranslated('global', slug)) {
       return doc
     }
 

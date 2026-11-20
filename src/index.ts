@@ -7,10 +7,32 @@ import { createAutoTranslateEndpoints } from './api/endpoints'
 
 export * from './types'
 export { DatabaseCrawler } from './crawler/database-crawler'
-export { TranslationQueue, localizeItemIds, stripUnlocalizedFields } from './queue/translation-queue'
-export { translateDocument, mergePreservingExisting, extractTranslatableStrings, applyTranslationsToDocument } from './engine/document-translator'
+export {
+  TranslationQueue,
+  localizeItemIds,
+  stripUnlocalizedFields,
+  inFlightTranslations,
+  inFlightTranslationKey,
+  isDocBeingTranslated,
+} from './queue/translation-queue'
+export {
+  translateDocument,
+  translateDocumentDetailed,
+  mergePreservingExisting,
+  extractTranslatableStrings,
+  applyTranslationsToDocument,
+  buildLocalizedTextFieldPaths,
+} from './engine/document-translator'
 export { translateLexicalAST } from './engine/lexical-compressor'
-export { checkLibreTranslateHealth, translateBatchViaLibre } from './engine/libretranslate'
+export {
+  checkLibreTranslateHealth,
+  translateBatchViaLibre,
+  translateBatchViaLibreDetailed,
+  translateSingleText,
+  smartSentenceCase,
+  DEFAULT_PRESERVE_WORDS,
+  looksUntranslated,
+} from './engine/libretranslate'
 export { defaultSlugify } from './engine/slugifier'
 export { isTranslatableField, shouldSkipValue } from './engine/filter'
 export {
@@ -86,6 +108,10 @@ export const autoTranslatePlugin =
       connectionString: connStr,
       sourceLocale,
       targetLocales,
+      // Fork 1.4.0 (§7): new additive options, all safe defaults.
+      failLoudly: pluginOptions.failLoudly,
+      schemaAwareFiltering: pluginOptions.schemaAwareFiltering,
+      translateLayoutBlocks: pluginOptions.translateLayoutBlocks,
     })
 
     // Derive bulk crawler table filter from enabled collections/globals

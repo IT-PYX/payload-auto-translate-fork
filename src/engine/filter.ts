@@ -37,7 +37,11 @@ export const SYSTEM_FIELD_EXCLUSIONS = new Set([
   'updatedAt',
   'blockType',
   'blockName',
-  'layout',
+  // Fork 1.4.0 (§4): 'layout' was REMOVED from this set. The plugin never
+  // translated Pages/Products/Categories layout blocks because of this one
+  // entry. Block identity (id, blockType, blockName) stays excluded; block
+  // text fields now translate. Pass translateLayoutBlocks=false to
+  // isTranslatableField to restore the old behaviour per call site.
   'status',
   'alignment',
   'color',
@@ -160,17 +164,37 @@ export function shouldSkipValue(
 
 /**
  * Checks if a field name should be excluded from translation.
+ *
+ * Fork 1.4.0 (§3): name-based struct-key skipping — a field whose name ends
+ * with `Type`, `Mode`, or `Position` is a structural/enum field, never prose
+ * (generalizes the EASCO rev-7 fix: linkType, imagePosition, selectionMode,
+ * fetchMode). Select/radio values are additionally excluded by the
+ * schema-aware allowlist in document-translator (§3), which only admits
+ * localized text-like fields.
+ *
+ * Fork 1.4.0 (§4): `translateLayoutBlocks` (default true) controls whether
+ * the `layout` blocks field is translatable. Pass false to restore the
+ * v1.3.3 behaviour of never translating layout blocks.
  */
 export function isTranslatableField(
   fieldName: string,
   customExclusions?: Set<string>,
   allowSlug = false,
+  translateLayoutBlocks = true,
 ): boolean {
   if (fieldName === 'slug') return allowSlug
+  if (fieldName === 'layout' && !translateLayoutBlocks) return false
   if (SYSTEM_FIELD_EXCLUSIONS.has(fieldName)) return false
   if (customExclusions && customExclusions.has(fieldName)) return false
   if (fieldName.startsWith('_')) return false
   if (fieldName.endsWith('_id') || fieldName.endsWith('Id')) return false
+  if (
+    fieldName.endsWith('Type') ||
+    fieldName.endsWith('Mode') ||
+    fieldName.endsWith('Position')
+  ) {
+    return false
+  }
 
   // Generic link, URL, and HTML derived field pattern matching across any project
   if (
