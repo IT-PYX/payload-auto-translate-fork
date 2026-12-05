@@ -792,33 +792,71 @@ export class TranslationQueue {
 
     localizeItemIds(mergedData, targetLocale)
 
+    // Fork 1.4.1 (§7): normalize upload/relationship values before the
+    // save-back. Payload's own beforeValidate turns a populated relation
+    // object into NaN when the related collection uses numeric ids
+    // (parseFloat(object)), which then fails upload validation
+    // ("SEO > SEO > Meta Image") and kills the whole locale job even
+    // though every translated string was fine. A translation write must
+    // never fail because of a non-text field: ids are normalized here,
+    // unusable values are dropped (omitting a field leaves the stored
+    // value untouched), and a validation failure retries once with all
+    // relationship fields removed.
+    if (schemaFields) {
+      const notes = sanitizeRelationshipValues(mergedData, schemaFields)
+      for (const note of notes) {
+        console.warn(`[auto-translate] sanitized relationship value at ${note}`)
+      }
+    }
+
     // Fork 1.4.0 (§2): mark this doc in-flight while the write happens so
     // the afterChange hook skips it even though the `req.context`
     // isAutoTranslating guard is unreliable on Local-API writes.
     const inFlightKey = inFlightTranslationKey(entityType, slug, docId, targetLocale)
     inFlightTranslations.add(inFlightKey)
-    try {
+    const payloadInstance = this.payload
+    const writeLocale = async (data: Record<string, any>): Promise<void> => {
       if (entityType === 'collection') {
-        await this.payload.update({
+        await payloadInstance.update({
           collection: slug as any,
           id: docId!,
           locale: targetLocale as any,
-          data: mergedData,
+          data,
           draft: isDraft,
           context: {
             isAutoTranslating: true, // Infinite loop guard
           },
         })
       } else {
-        await this.payload.updateGlobal({
+        await payloadInstance.updateGlobal({
           slug: slug as any,
           locale: targetLocale as any,
-          data: mergedData,
+          data,
           draft: isDraft,
           context: {
             isAutoTranslating: true, // Infinite loop guard
           },
         })
+      }
+    }
+    try {
+      try {
+        await writeLocale(mergedData)
+      } catch (err: any) {
+        const detail = err?.data?.errors ? JSON.stringify(err.data.errors).slice(0, 1000) : ''
+        console.error(
+          `[auto-translate] save-back failed for ${slug} (ID: ${docId}) [${targetLocale}]: ${err?.message || err} ${detail}`,
+        )
+        console.error(
+          `[auto-translate] failing payload meta: ${JSON.stringify((mergedData as any)?.meta ?? null).slice(0, 500)}`,
+        )
+        if (!schemaFields) throw err
+        const stripped = JSON.parse(JSON.stringify(mergedData))
+        const removed = stripRelationshipFields(stripped, schemaFields)
+        console.warn(
+          `[auto-translate] retrying save-back without relationship fields (removed: ${removed.join(', ') || 'none'})`,
+        )
+        await writeLocale(stripped)
       }
     } finally {
       inFlightTranslations.delete(inFlightKey)
@@ -1039,4 +1077,200 @@ export function stripUnlocalizedFields(data: Record<string, any>, fields: any[] 
   }
 
   processFields(fields, data, false)
+}
+
+/**
+ * Fork 1.4.1 (§7): walks the schema like stripUnlocalizedFields and
+ * normalizes every upload/relationship value in the save-back payload:
+ * populated objects become their id, numeric strings become numbers,
+ * polymorphic { value, relationTo } wrappers keep their shape with a
+ * normalized value. Anything that cannot become a valid id (object
+ * without id, NaN, non-numeric string, boolean) is deleted — omitting
+ * a field from a Payload update leaves the stored value untouched, so
+ * dropping is always safe. Returns human-readable notes for logging.
+ */
+export function sanitizeRelationshipValues(
+  data: Record<string, any>,
+  fields: any[] = [],
+): string[] {
+  const notes: string[] = []
+  if (!data || typeof data !== 'object') return notes
+
+  const normalizeOne = (val: any): { ok: boolean; value?: any } => {
+    if (val === null || val === undefined) return { ok: true, value: val }
+    if (typeof val === 'number') {
+      return Number.isNaN(val) ? { ok: false } : { ok: true, value: val }
+    }
+    if (typeof val === 'string') {
+      if (val === '' || val === 'null' || val === 'none') return { ok: true, value: null }
+      const n = Number(val)
+      return Number.isNaN(n) ? { ok: false } : { ok: true, value: n }
+    }
+    if (typeof val === 'object') {
+      if ('value' in val && 'relationTo' in val) {
+        const inner = normalizeOne(val.value)
+        return inner.ok ? { ok: true, value: { ...val, value: inner.value } } : { ok: false }
+      }
+      if ('id' in val) return normalizeOne(val.id)
+      return { ok: false }
+    }
+    return { ok: false }
+  }
+
+  const walk = (fieldList: any[], targetObj: Record<string, any>, path: string): void => {
+    if (!Array.isArray(fieldList) || !targetObj || typeof targetObj !== 'object') return
+    for (const f of fieldList) {
+      if (!f || typeof f !== 'object') continue
+
+      if (f.type === 'tabs' && Array.isArray(f.tabs)) {
+        for (const tab of f.tabs) {
+          if (tab?.name && targetObj[tab.name] && typeof targetObj[tab.name] === 'object') {
+            walk(tab.fields, targetObj[tab.name], path ? `${path}.${tab.name}` : tab.name)
+          } else {
+            walk(tab.fields, targetObj, path)
+          }
+        }
+        continue
+      }
+      if ((f.type === 'row' || f.type === 'collapsible') && Array.isArray(f.fields)) {
+        walk(f.fields, targetObj, path)
+        continue
+      }
+      if (f.type === 'group' && f.name) {
+        if (targetObj[f.name] && typeof targetObj[f.name] === 'object') {
+          walk(f.fields, targetObj[f.name], path ? `${path}.${f.name}` : f.name)
+        }
+        continue
+      }
+      if (f.type === 'array' && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          targetObj[f.name].forEach((item: any, i: number) => {
+            if (item && typeof item === 'object') {
+              walk(f.fields, item, `${path ? `${path}.` : ''}${f.name}[${i}]`)
+            }
+          })
+        }
+        continue
+      }
+      if (f.type === 'blocks' && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          const blockDefs = new Map<string, any>()
+          for (const b of f.blocks || []) {
+            if (b?.slug) blockDefs.set(b.slug, b)
+          }
+          targetObj[f.name].forEach((item: any, i: number) => {
+            if (item && typeof item === 'object') {
+              const def = blockDefs.get(item.blockType)
+              walk(def?.fields || [], item, `${path ? `${path}.` : ''}${f.name}[${i}]`)
+            }
+          })
+        }
+        continue
+      }
+      if ((f.type === 'upload' || f.type === 'relationship') && f.name && f.name in targetObj) {
+        const fieldPath = path ? `${path}.${f.name}` : f.name
+        const raw = targetObj[f.name]
+        if (Array.isArray(raw)) {
+          const cleaned: any[] = []
+          raw.forEach((entry: any, i: number) => {
+            const r = normalizeOne(entry)
+            if (r.ok) {
+              if (r.value !== entry) notes.push(`${fieldPath}[${i}]: ${JSON.stringify(entry)?.slice(0, 80)} -> ${JSON.stringify(r.value)}`)
+              cleaned.push(r.value)
+            } else {
+              notes.push(`${fieldPath}[${i}]: dropped unusable value ${JSON.stringify(entry)?.slice(0, 80)}`)
+            }
+          })
+          targetObj[f.name] = cleaned
+        } else {
+          const r = normalizeOne(raw)
+          if (r.ok) {
+            if (r.value !== raw) {
+              notes.push(`${fieldPath}: ${JSON.stringify(raw)?.slice(0, 80)} -> ${JSON.stringify(r.value)}`)
+              targetObj[f.name] = r.value
+            }
+          } else {
+            notes.push(`${fieldPath}: dropped unusable value ${JSON.stringify(raw)?.slice(0, 80)}`)
+            delete targetObj[f.name]
+          }
+        }
+      }
+    }
+  }
+
+  walk(fields, data, '')
+  return notes
+}
+
+/**
+ * Fork 1.4.1 (§7): removes every upload/relationship field from a
+ * save-back payload (retry path after a validation failure). Omitting
+ * a field leaves its stored value untouched, so translations still
+ * land. Returns the removed field paths for logging.
+ */
+export function stripRelationshipFields(
+  data: Record<string, any>,
+  fields: any[] = [],
+): string[] {
+  const removed: string[] = []
+  if (!data || typeof data !== 'object') return removed
+
+  const walk = (fieldList: any[], targetObj: Record<string, any>, path: string): void => {
+    if (!Array.isArray(fieldList) || !targetObj || typeof targetObj !== 'object') return
+    for (const f of fieldList) {
+      if (!f || typeof f !== 'object') continue
+      if (f.type === 'tabs' && Array.isArray(f.tabs)) {
+        for (const tab of f.tabs) {
+          if (tab?.name && targetObj[tab.name] && typeof targetObj[tab.name] === 'object') {
+            walk(tab.fields, targetObj[tab.name], path ? `${path}.${tab.name}` : tab.name)
+          } else {
+            walk(tab.fields, targetObj, path)
+          }
+        }
+        continue
+      }
+      if ((f.type === 'row' || f.type === 'collapsible') && Array.isArray(f.fields)) {
+        walk(f.fields, targetObj, path)
+        continue
+      }
+      if (f.type === 'group' && f.name) {
+        if (targetObj[f.name] && typeof targetObj[f.name] === 'object') {
+          walk(f.fields, targetObj[f.name], path ? `${path}.${f.name}` : f.name)
+        }
+        continue
+      }
+      if (f.type === 'array' && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          targetObj[f.name].forEach((item: any, i: number) => {
+            if (item && typeof item === 'object') {
+              walk(f.fields, item, `${path ? `${path}.` : ''}${f.name}[${i}]`)
+            }
+          })
+        }
+        continue
+      }
+      if (f.type === 'blocks' && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          const blockDefs = new Map<string, any>()
+          for (const b of f.blocks || []) {
+            if (b?.slug) blockDefs.set(b.slug, b)
+          }
+          targetObj[f.name].forEach((item: any, i: number) => {
+            if (item && typeof item === 'object') {
+              const def = blockDefs.get(item.blockType)
+              walk(def?.fields || [], item, `${path ? `${path}.` : ''}${f.name}[${i}]`)
+            }
+          })
+        }
+        continue
+      }
+      if ((f.type === 'upload' || f.type === 'relationship') && f.name && f.name in targetObj) {
+        removed.push(path ? `${path}.${f.name}` : f.name)
+        delete targetObj[f.name]
+      }
+    }
+  }
+
+  walk(fields, data, '')
+  return removed
 }

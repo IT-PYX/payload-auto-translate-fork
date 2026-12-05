@@ -1928,15 +1928,22 @@ var TranslationQueue = class {
       stripUnlocalizedFields(mergedData, schemaFields);
     }
     localizeItemIds(mergedData, targetLocale);
+    if (schemaFields) {
+      const notes = sanitizeRelationshipValues(mergedData, schemaFields);
+      for (const note of notes) {
+        console.warn(`[auto-translate] sanitized relationship value at ${note}`);
+      }
+    }
     const inFlightKey = inFlightTranslationKey(entityType, slug, docId, targetLocale);
     inFlightTranslations.add(inFlightKey);
-    try {
+    const payloadInstance = this.payload;
+    const writeLocale = async (data2) => {
       if (entityType === "collection") {
-        await this.payload.update({
+        await payloadInstance.update({
           collection: slug,
           id: docId,
           locale: targetLocale,
-          data: mergedData,
+          data: data2,
           draft: isDraft,
           context: {
             isAutoTranslating: true
@@ -1944,16 +1951,36 @@ var TranslationQueue = class {
           }
         });
       } else {
-        await this.payload.updateGlobal({
+        await payloadInstance.updateGlobal({
           slug,
           locale: targetLocale,
-          data: mergedData,
+          data: data2,
           draft: isDraft,
           context: {
             isAutoTranslating: true
             // Infinite loop guard
           }
         });
+      }
+    };
+    try {
+      try {
+        await writeLocale(mergedData);
+      } catch (err) {
+        const detail = err?.data?.errors ? JSON.stringify(err.data.errors).slice(0, 1e3) : "";
+        console.error(
+          `[auto-translate] save-back failed for ${slug} (ID: ${docId}) [${targetLocale}]: ${err?.message || err} ${detail}`
+        );
+        console.error(
+          `[auto-translate] failing payload meta: ${JSON.stringify(mergedData?.meta ?? null).slice(0, 500)}`
+        );
+        if (!schemaFields) throw err;
+        const stripped = JSON.parse(JSON.stringify(mergedData));
+        const removed = stripRelationshipFields(stripped, schemaFields);
+        console.warn(
+          `[auto-translate] retrying save-back without relationship fields (removed: ${removed.join(", ") || "none"})`
+        );
+        await writeLocale(stripped);
       }
     } finally {
       inFlightTranslations.delete(inFlightKey);
@@ -2128,6 +2155,172 @@ function stripUnlocalizedFields(data, fields = []) {
     }
   };
   processFields(fields, data, false);
+}
+function sanitizeRelationshipValues(data, fields = []) {
+  const notes = [];
+  if (!data || typeof data !== "object") return notes;
+  const normalizeOne = (val) => {
+    if (val === null || val === void 0) return { ok: true, value: val };
+    if (typeof val === "number") {
+      return Number.isNaN(val) ? { ok: false } : { ok: true, value: val };
+    }
+    if (typeof val === "string") {
+      if (val === "" || val === "null" || val === "none") return { ok: true, value: null };
+      const n = Number(val);
+      return Number.isNaN(n) ? { ok: false } : { ok: true, value: n };
+    }
+    if (typeof val === "object") {
+      if ("value" in val && "relationTo" in val) {
+        const inner = normalizeOne(val.value);
+        return inner.ok ? { ok: true, value: { ...val, value: inner.value } } : { ok: false };
+      }
+      if ("id" in val) return normalizeOne(val.id);
+      return { ok: false };
+    }
+    return { ok: false };
+  };
+  const walk = (fieldList, targetObj, path) => {
+    if (!Array.isArray(fieldList) || !targetObj || typeof targetObj !== "object") return;
+    for (const f of fieldList) {
+      if (!f || typeof f !== "object") continue;
+      if (f.type === "tabs" && Array.isArray(f.tabs)) {
+        for (const tab of f.tabs) {
+          if (tab?.name && targetObj[tab.name] && typeof targetObj[tab.name] === "object") {
+            walk(tab.fields, targetObj[tab.name], path ? `${path}.${tab.name}` : tab.name);
+          } else {
+            walk(tab.fields, targetObj, path);
+          }
+        }
+        continue;
+      }
+      if ((f.type === "row" || f.type === "collapsible") && Array.isArray(f.fields)) {
+        walk(f.fields, targetObj, path);
+        continue;
+      }
+      if (f.type === "group" && f.name) {
+        if (targetObj[f.name] && typeof targetObj[f.name] === "object") {
+          walk(f.fields, targetObj[f.name], path ? `${path}.${f.name}` : f.name);
+        }
+        continue;
+      }
+      if (f.type === "array" && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          targetObj[f.name].forEach((item, i) => {
+            if (item && typeof item === "object") {
+              walk(f.fields, item, `${path ? `${path}.` : ""}${f.name}[${i}]`);
+            }
+          });
+        }
+        continue;
+      }
+      if (f.type === "blocks" && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          const blockDefs = /* @__PURE__ */ new Map();
+          for (const b of f.blocks || []) {
+            if (b?.slug) blockDefs.set(b.slug, b);
+          }
+          targetObj[f.name].forEach((item, i) => {
+            if (item && typeof item === "object") {
+              const def = blockDefs.get(item.blockType);
+              walk(def?.fields || [], item, `${path ? `${path}.` : ""}${f.name}[${i}]`);
+            }
+          });
+        }
+        continue;
+      }
+      if ((f.type === "upload" || f.type === "relationship") && f.name && f.name in targetObj) {
+        const fieldPath = path ? `${path}.${f.name}` : f.name;
+        const raw = targetObj[f.name];
+        if (Array.isArray(raw)) {
+          const cleaned = [];
+          raw.forEach((entry, i) => {
+            const r = normalizeOne(entry);
+            if (r.ok) {
+              if (r.value !== entry) notes.push(`${fieldPath}[${i}]: ${JSON.stringify(entry)?.slice(0, 80)} -> ${JSON.stringify(r.value)}`);
+              cleaned.push(r.value);
+            } else {
+              notes.push(`${fieldPath}[${i}]: dropped unusable value ${JSON.stringify(entry)?.slice(0, 80)}`);
+            }
+          });
+          targetObj[f.name] = cleaned;
+        } else {
+          const r = normalizeOne(raw);
+          if (r.ok) {
+            if (r.value !== raw) {
+              notes.push(`${fieldPath}: ${JSON.stringify(raw)?.slice(0, 80)} -> ${JSON.stringify(r.value)}`);
+              targetObj[f.name] = r.value;
+            }
+          } else {
+            notes.push(`${fieldPath}: dropped unusable value ${JSON.stringify(raw)?.slice(0, 80)}`);
+            delete targetObj[f.name];
+          }
+        }
+      }
+    }
+  };
+  walk(fields, data, "");
+  return notes;
+}
+function stripRelationshipFields(data, fields = []) {
+  const removed = [];
+  if (!data || typeof data !== "object") return removed;
+  const walk = (fieldList, targetObj, path) => {
+    if (!Array.isArray(fieldList) || !targetObj || typeof targetObj !== "object") return;
+    for (const f of fieldList) {
+      if (!f || typeof f !== "object") continue;
+      if (f.type === "tabs" && Array.isArray(f.tabs)) {
+        for (const tab of f.tabs) {
+          if (tab?.name && targetObj[tab.name] && typeof targetObj[tab.name] === "object") {
+            walk(tab.fields, targetObj[tab.name], path ? `${path}.${tab.name}` : tab.name);
+          } else {
+            walk(tab.fields, targetObj, path);
+          }
+        }
+        continue;
+      }
+      if ((f.type === "row" || f.type === "collapsible") && Array.isArray(f.fields)) {
+        walk(f.fields, targetObj, path);
+        continue;
+      }
+      if (f.type === "group" && f.name) {
+        if (targetObj[f.name] && typeof targetObj[f.name] === "object") {
+          walk(f.fields, targetObj[f.name], path ? `${path}.${f.name}` : f.name);
+        }
+        continue;
+      }
+      if (f.type === "array" && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          targetObj[f.name].forEach((item, i) => {
+            if (item && typeof item === "object") {
+              walk(f.fields, item, `${path ? `${path}.` : ""}${f.name}[${i}]`);
+            }
+          });
+        }
+        continue;
+      }
+      if (f.type === "blocks" && f.name) {
+        if (Array.isArray(targetObj[f.name])) {
+          const blockDefs = /* @__PURE__ */ new Map();
+          for (const b of f.blocks || []) {
+            if (b?.slug) blockDefs.set(b.slug, b);
+          }
+          targetObj[f.name].forEach((item, i) => {
+            if (item && typeof item === "object") {
+              const def = blockDefs.get(item.blockType);
+              walk(def?.fields || [], item, `${path ? `${path}.` : ""}${f.name}[${i}]`);
+            }
+          });
+        }
+        continue;
+      }
+      if ((f.type === "upload" || f.type === "relationship") && f.name && f.name in targetObj) {
+        removed.push(path ? `${path}.${f.name}` : f.name);
+        delete targetObj[f.name];
+      }
+    }
+  };
+  walk(fields, data, "");
+  return removed;
 }
 var { Pool: Pool2 } = pg;
 var DatabaseCrawler = class {
@@ -2894,6 +3087,6 @@ var autoTranslatePlugin = (pluginOptions = {}) => (incomingConfig) => {
 };
 var index_default = autoTranslatePlugin;
 
-export { DEFAULT_PRESERVE_WORDS, DatabaseCrawler, TranslationQueue, applySchemaTranslations, applyTranslationsToDocument, autoTranslatePlugin, buildLocalizedTextFieldPaths, checkLibreTranslateHealth, index_default as default, defaultSlugify, extractTranslatableSchemaStrings, extractTranslatableStrings, inFlightTranslationKey, inFlightTranslations, isDocBeingTranslated, isTranslatableField, localizeItemIds, localizeSchemaUrl, looksUntranslated, mergePreservingExisting, shouldSkipValue, smartSentenceCase, stripUnlocalizedFields, translateBatchViaLibre, translateBatchViaLibreDetailed, translateDocument, translateDocumentDetailed, translateLexicalAST, translateSchemaJSONLD, translateSingleText };
+export { DEFAULT_PRESERVE_WORDS, DatabaseCrawler, TranslationQueue, applySchemaTranslations, applyTranslationsToDocument, autoTranslatePlugin, buildLocalizedTextFieldPaths, checkLibreTranslateHealth, index_default as default, defaultSlugify, extractTranslatableSchemaStrings, extractTranslatableStrings, inFlightTranslationKey, inFlightTranslations, isDocBeingTranslated, isTranslatableField, localizeItemIds, localizeSchemaUrl, looksUntranslated, mergePreservingExisting, sanitizeRelationshipValues, shouldSkipValue, smartSentenceCase, stripRelationshipFields, stripUnlocalizedFields, translateBatchViaLibre, translateBatchViaLibreDetailed, translateDocument, translateDocumentDetailed, translateLexicalAST, translateSchemaJSONLD, translateSingleText };
 //# sourceMappingURL=index.js.map
 //# sourceMappingURL=index.js.map

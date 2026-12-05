@@ -433,6 +433,24 @@ declare function localizeItemIds(item: any, targetLocale: string): void;
  * so deleting non-localized fields here is safe.
  */
 declare function stripUnlocalizedFields(data: Record<string, any>, fields?: any[]): void;
+/**
+ * Fork 1.4.1 (§7): walks the schema like stripUnlocalizedFields and
+ * normalizes every upload/relationship value in the save-back payload:
+ * populated objects become their id, numeric strings become numbers,
+ * polymorphic { value, relationTo } wrappers keep their shape with a
+ * normalized value. Anything that cannot become a valid id (object
+ * without id, NaN, non-numeric string, boolean) is deleted — omitting
+ * a field from a Payload update leaves the stored value untouched, so
+ * dropping is always safe. Returns human-readable notes for logging.
+ */
+declare function sanitizeRelationshipValues(data: Record<string, any>, fields?: any[]): string[];
+/**
+ * Fork 1.4.1 (§7): removes every upload/relationship field from a
+ * save-back payload (retry path after a validation failure). Omitting
+ * a field leaves its stored value untouched, so translations still
+ * land. Returns the removed field paths for logging.
+ */
+declare function stripRelationshipFields(data: Record<string, any>, fields?: any[]): string[];
 
 /**
  * Fork 1.4.0 (§3) — schema-aware extraction options.
@@ -651,4 +669,4 @@ declare function translateSchemaJSONLD(schema: any, targetLocale: string, source
 
 declare const autoTranslatePlugin: (pluginOptions?: AutoTranslatePluginOptions) => Plugin;
 
-export { type ActiveTranslationOptions, type AutoTranslatePluginOptions, type BulkProgress, type CollectionConfigOptions, type CrawlerOptions, DEFAULT_PRESERVE_WORDS, DatabaseCrawler, type EngineOptions, type FallbackRetryOptions, type SchemaTranslationOptions, type SlugChangeInfo, type SlugTranslationOptions, type TranslationJob, TranslationQueue, applySchemaTranslations, applyTranslationsToDocument, autoTranslatePlugin, buildLocalizedTextFieldPaths, checkLibreTranslateHealth, autoTranslatePlugin as default, defaultSlugify, extractTranslatableSchemaStrings, extractTranslatableStrings, inFlightTranslationKey, inFlightTranslations, isDocBeingTranslated, isTranslatableField, localizeItemIds, localizeSchemaUrl, looksUntranslated, mergePreservingExisting, shouldSkipValue, smartSentenceCase, stripUnlocalizedFields, translateBatchViaLibre, translateBatchViaLibreDetailed, translateDocument, translateDocumentDetailed, translateLexicalAST, translateSchemaJSONLD, translateSingleText };
+export { type ActiveTranslationOptions, type AutoTranslatePluginOptions, type BulkProgress, type CollectionConfigOptions, type CrawlerOptions, DEFAULT_PRESERVE_WORDS, DatabaseCrawler, type EngineOptions, type FallbackRetryOptions, type SchemaTranslationOptions, type SlugChangeInfo, type SlugTranslationOptions, type TranslationJob, TranslationQueue, applySchemaTranslations, applyTranslationsToDocument, autoTranslatePlugin, buildLocalizedTextFieldPaths, checkLibreTranslateHealth, autoTranslatePlugin as default, defaultSlugify, extractTranslatableSchemaStrings, extractTranslatableStrings, inFlightTranslationKey, inFlightTranslations, isDocBeingTranslated, isTranslatableField, localizeItemIds, localizeSchemaUrl, looksUntranslated, mergePreservingExisting, sanitizeRelationshipValues, shouldSkipValue, smartSentenceCase, stripRelationshipFields, stripUnlocalizedFields, translateBatchViaLibre, translateBatchViaLibreDetailed, translateDocument, translateDocumentDetailed, translateLexicalAST, translateSchemaJSONLD, translateSingleText };

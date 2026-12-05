@@ -10,6 +10,8 @@ export { DatabaseCrawler } from './crawler/database-crawler'
 export {
   TranslationQueue,
   localizeItemIds,
+  sanitizeRelationshipValues,
+  stripRelationshipFields,
   stripUnlocalizedFields,
   inFlightTranslations,
   inFlightTranslationKey,
