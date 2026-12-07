@@ -862,6 +862,40 @@ export class TranslationQueue {
       inFlightTranslations.delete(inFlightKey)
     }
 
+    // Fork 1.4.2: post-write verification. A save-back can "succeed" while
+    // writing to the WRONG locale row (proven 2026-12-07: a CMS beforeChange
+    // hook's nested findByID mutated req.locale to 'en', so every blog
+    // translation write landed in the EN row and jobs completed silently
+    // for hours). Re-read the target locale and fail the job loudly when
+    // the values we just wrote are not there — a loud failure retries and
+    // surfaces; a silent wrong-locale write corrupts the source.
+    if (entityType === 'collection') {
+      const verifyFields = ['title', 'name', 'slug'].filter(
+        (f) => typeof (mergedData as any)?.[f] === 'string' && (mergedData as any)[f].length > 0,
+      )
+      if (verifyFields.length > 0) {
+        let landed: Record<string, any> | null = null
+        try {
+          landed = await payloadInstance.findByID({
+            collection: slug as any,
+            id: docId!,
+            locale: targetLocale as any,
+            fallbackLocale: false as any,
+            draft: isDraft,
+            depth: 0,
+          })
+        } catch {
+          landed = null
+        }
+        const missing = verifyFields.filter((f) => !landed?.[f])
+        if (missing.length > 0) {
+          throw new Error(
+            `[auto-translate] save-back verification failed for ${slug} (ID: ${docId}) [${targetLocale}]: wrote ${verifyFields.join(', ')} but target locale still empty for ${missing.join(', ')} — the write may have landed in the wrong locale row`,
+          )
+        }
+      }
+    }
+
     console.log(`  ✓ [${targetLocale.toUpperCase()}] Updated ${slug} (ID: ${docId || 'global'})`)
   }
 

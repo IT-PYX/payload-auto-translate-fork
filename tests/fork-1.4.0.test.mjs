@@ -75,11 +75,15 @@ globalThis.fetch = async (url, init = {}) => {
 }
 
 function stubPayload(fields, existingDoc, onUpdate) {
+  // Fork 1.4.2 post-write verification re-reads the target locale after
+  // update; the stub must reflect the write like a real Payload would.
+  let landed = { ...existingDoc }
   return {
     collections: { products: { config: { fields } } },
-    findByID: async () => existingDoc,
+    findByID: async () => landed,
     update: async (args) => {
       onUpdate(args.data)
+      landed = { ...landed, ...args.data }
       return {}
     },
   }
@@ -305,4 +309,31 @@ test('Fork 1.4.0 (§2) — engine health probe reports up/down', async () => {
   } finally {
     mode = 'live'
   }
+})
+
+test('Fork 1.4.2 (g) — save-back that lands in the wrong locale row fails loudly', async () => {
+  const queue = new TranslationQueue({ engineUrl: ENGINE, slug: { enabled: true } })
+  const fields = [
+    { name: 'title', type: 'text', localized: true },
+    { name: 'slug', type: 'text', localized: true },
+  ]
+  // Simulates the 2026-12-07 slugGuard req.locale mutation: update()
+  // "succeeds" but the target-locale row stays empty (the write went to
+  // the source locale instead). findByID always returns the empty doc.
+  queue.setPayload({
+    collections: { products: { config: { fields } } },
+    findByID: async () => ({}),
+    update: async () => ({}),
+  })
+  await assert.rejects(
+    queue.translateAndSaveSingleLocale({
+      entityType: 'collection',
+      slug: 'products',
+      docId: 44,
+      sourceLocale: 'en',
+      targetLocale: 'de',
+      data: { title: 'New Title', slug: 'new-title' },
+    }),
+    /save-back verification failed/,
+  )
 })

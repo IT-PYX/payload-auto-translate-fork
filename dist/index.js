@@ -1985,6 +1985,32 @@ var TranslationQueue = class {
     } finally {
       inFlightTranslations.delete(inFlightKey);
     }
+    if (entityType === "collection") {
+      const verifyFields = ["title", "name", "slug"].filter(
+        (f) => typeof mergedData?.[f] === "string" && mergedData[f].length > 0
+      );
+      if (verifyFields.length > 0) {
+        let landed = null;
+        try {
+          landed = await payloadInstance.findByID({
+            collection: slug,
+            id: docId,
+            locale: targetLocale,
+            fallbackLocale: false,
+            draft: isDraft,
+            depth: 0
+          });
+        } catch {
+          landed = null;
+        }
+        const missing = verifyFields.filter((f) => !landed?.[f]);
+        if (missing.length > 0) {
+          throw new Error(
+            `[auto-translate] save-back verification failed for ${slug} (ID: ${docId}) [${targetLocale}]: wrote ${verifyFields.join(", ")} but target locale still empty for ${missing.join(", ")} \u2014 the write may have landed in the wrong locale row`
+          );
+        }
+      }
+    }
     console.log(`  \u2713 [${targetLocale.toUpperCase()}] Updated ${slug} (ID: ${docId || "global"})`);
   }
   /**
